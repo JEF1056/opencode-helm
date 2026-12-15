@@ -1,0 +1,774 @@
+import path from "node:path";
+
+const DIAGNOSTIC_VERBS = new Set([
+  "log",
+  "sample",
+  "powermetrics",
+  "spindump",
+  "dmesg",
+  "lldb",
+  "fs_usage",
+  "dtrace",
+  "tccutil",
+]);
+
+const PROFILER_VERBS = new Set(["sample", "spindump"]);
+
+const AGGREGATOR_VERBS = new Set(["sort", "uniq", "awk", "grep", "rg"]);
+
+const EMPTY_DIAG_VERBS = new Set([
+  "log",
+  "sample",
+  "powermetrics",
+  "lsof",
+  "ps",
+  "nettop",
+  "grep",
+  "rg",
+  "find",
+  "osascript",
+]);
+
+const PREFIX_WRAPPERS = new Set(["sudo", "env", "command", "nohup", "time"]);
+
+export const READ_ONLY_AGENTS = new Set(["debug", "critic"]);
+
+export const PRUNED_OPENCODE_SKILLS = new Set([
+  "brandkit",
+  "full-output-enforcement",
+  "gpt-taste",
+  "high-end-visual-design",
+  "image-to-code",
+  "imagegen-frontend-mobile",
+  "imagegen-frontend-web",
+  "industrial-brutalist-ui",
+  "minimalist-ui",
+  "redesign-existing-projects",
+  "stitch-design-taste",
+]);
+
+const MUTATING_VERBS = new Set([
+  "kill",
+  "killall",
+  "pkill",
+  "osascript",
+  "launchctl",
+  "rm",
+  "mv",
+  "cp",
+  "chmod",
+  "chown",
+  "tee",
+  "tccutil",
+  "installer",
+  "open",
+  "swiftc",
+  "clang",
+  "clang++",
+  "cc",
+  "gcc",
+]);
+
+const SQL_WRITE_RE = /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM)\b/i;
+const PROTECTED_SYSTEM_PATH_RE = /(?:^|[\s"'])\/(Applications|System|Library|var\/root)(?:\/|[\s"']|$)/;
+const INPUT_TAP_RE = /\b(CGEventTap|cghidEventTap|clickbridge)\b/;
+const INPUT_TAP_EXEC_VERBS = new Set([
+  "clickbridge",
+  "swift",
+  "swiftc",
+  "clang",
+  "clang++",
+  "cc",
+  "gcc",
+  "bash",
+  "sh",
+  "zsh",
+  "python",
+  "python3",
+  "nohup",
+  "open",
+]);
+
+function stripHeredocs(command) {
+  return command.replace(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[^\n]*\n[\s\S]*?\n\s*\1(?:\s|$)/g, "<<HEREDOC ");
+}
+
+function hasAnyFlag(tokens, flags) {
+  return tokens.slice(1).some((t) => flags.includes(t) || (/^-[a-zA-Z]+$/.test(t) && [...t.slice(1)].some((ch) => flags.includes(`-${ch}`))));
+}
+
+function isMutatingSegment(verb, tokens, rawSegment = "") {
+  if (MUTATING_VERBS.has(verb)) return true;
+  const sub = tokens[1] || "";
+  if (verb === "systemextensionsctl") {
+    return ["reset", "developer", "uninstall"].includes(sub);
+  }
+  if (verb === "dd" && tokens.slice(1).some((t) => t.startsWith("of="))) return true;
+  if (verb === "xattr" && hasAnyFlag(tokens, ["-d", "-w", "-c", "-r"])) return true;
+  if (verb === "plutil" && tokens.slice(1).some((t) => ["-replace", "-insert", "-remove", "-convert"].includes(t))) return true;
+  if (verb === "PlistBuddy") {
+    const cmdText = tokens.slice(1).join(" ");
+    if (/\b(Add|Set|Delete|Merge|Import|Copy|Clear)\b/i.test(cmdText)) return true;
+  }
+  if (verb === "codesign" && hasAnyFlag(tokens, ["-s", "--sign", "-f", "--force", "--remove-signature"])) return true;
+  if (
+    verb === "security" &&
+    [
+      "add-trusted-cert",
+      "import",
+      "delete-certificate",
+      "add-generic-password",
+      "delete-generic-password",
+      "set-key-partition-list",
+    ].includes(sub)
+  ) {
+    return true;
+  }
+  if (verb === "sqlite3" && SQL_WRITE_RE.test(rawSegment)) return true;
+  if (verb === "defaults" && (sub === "write" || sub === "delete")) return true;
+  if (verb === "docker" && ["stop", "restart", "rm", "kill"].includes(sub)) return true;
+  if (verb === "sysctl" && tokens.slice(1).includes("-w")) return true;
+  if (
+    verb === "git" &&
+    ["commit", "push", "reset", "checkout", "clean", "apply", "revert"].includes(sub)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function evaluateHighRiskHostMutation(command, pipelines) {
+  if (/\bDYLD_INSERT_LIBRARIES\s*=/.test(command)) {
+    return {
+      ask: true,
+      message:
+        "[debug-guard] DYLD_INSERT_LIBRARIES runtime injection requires explicit user approval.",
+    };
+  }
+  if (/\b(CGEventTap|cghidEventTap)\b/.test(command) && /(?:>>?|<<|\btee\b)/.test(command)) {
+    return {
+      ask: true,
+      message:
+        "[debug-guard] Global input tap / CGEventTap helper requires explicit user approval and critic verification.",
+    };
+  }
+
+  for (const pipe of pipelines) {
+    for (const seg of pipe) {
+      const { verb, tokens, text } = seg;
+      if (
+        verb === "clickbridge" ||
+        (INPUT_TAP_EXEC_VERBS.has(verb) && INPUT_TAP_RE.test(text))
+      ) {
+        return {
+          ask: true,
+          message:
+            "[debug-guard] Global input tap / CGEventTap helper requires explicit user approval and critic verification.",
+        };
+      }
+      if (verb === "tccutil") {
+        return {
+          ask: true,
+          message: `[debug-guard] TCC database modification ("tccutil") requires explicit user approval.`,
+        };
+      }
+      if (verb === "sqlite3" && /TCC\.db/i.test(text) && SQL_WRITE_RE.test(text)) {
+        return {
+          ask: true,
+          message: `[debug-guard] Writing to TCC.db via sqlite3 requires explicit user approval.`,
+        };
+      }
+      if ((verb === "cp" || verb === "mv" || verb === "dd") && /TCC\.db/i.test(text)) {
+        return {
+          ask: true,
+          message: `[debug-guard] Modifying TCC.db files requires explicit user approval.`,
+        };
+      }
+      if (
+        (verb === "killall" || verb === "pkill") &&
+        /\b(tccd|replayd|WindowServer)\b/.test(text)
+      ) {
+        return {
+          ask: true,
+          message: `[debug-guard] Killing system daemon (${verb}) requires explicit user approval.`,
+        };
+      }
+      if (verb === "security" && ["add-trusted-cert", "import"].includes(tokens[1] || "")) {
+        return {
+          ask: true,
+          message: `[debug-guard] Modifying keychain certificates ("security ${tokens[1]}") requires explicit user approval.`,
+        };
+      }
+      if (
+        (verb === "chmod" ||
+          verb === "chown" ||
+          (verb === "codesign" && hasAnyFlag(tokens, ["-s", "--sign", "-f", "--force"])) ||
+          (verb === "xattr" && hasAnyFlag(tokens, ["-d", "-w", "-c"]))) &&
+        PROTECTED_SYSTEM_PATH_RE.test(text)
+      ) {
+        return {
+          ask: true,
+          message: `[debug-guard] Modifying permissions/signatures/xattrs on system or /Applications path ("${verb}") requires explicit user approval.`,
+        };
+      }
+      if (verb === "installer" && tokens.slice(1).includes("-pkg")) {
+        return {
+          ask: true,
+          message: `[debug-guard] Installing a macOS .pkg ("installer -pkg") requires explicit user approval.`,
+        };
+      }
+      if (verb === "systemextensionsctl" && ["reset", "developer", "uninstall"].includes(tokens[1] || "")) {
+        return {
+          ask: true,
+          message: `[debug-guard] System extension mutation ("systemextensionsctl ${tokens[1]}") requires explicit user approval.`,
+        };
+      }
+      if (
+        verb === "launchctl" &&
+        ["bootstrap", "bootout", "disable", "enable", "load", "unload"].includes(tokens[1] || "")
+      ) {
+        return {
+          ask: true,
+          message: `[debug-guard] launchd service mutation ("launchctl ${tokens[1]}") requires explicit user approval.`,
+        };
+      }
+      if (
+        verb === "osascript" &&
+        /\b(click\s+at|keystroke|key\s+code|set\s+URL|execute\b.*\bjavascript|activate|quit|press\b|perform\s+action)\b/i.test(
+          text,
+        )
+      ) {
+        return {
+          ask: true,
+          message: `[debug-guard] Mutating GUI osascript requires explicit user approval.`,
+        };
+      }
+    }
+  }
+
+  return { ask: false };
+}
+
+/**
+ * Split a shell string on operators (; && || |) while respecting quotes and escapes.
+ */
+function splitShellSegments(command) {
+  const segments = [];
+  let cur = "";
+  let quote = null;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    const two = command.slice(i, i + 2);
+    if (two === "&&" || two === "||") {
+      segments.push({ text: cur.trim(), sepAfter: two });
+      cur = "";
+      i++;
+      continue;
+    }
+    if (ch === ";" || ch === "|") {
+      segments.push({ text: cur.trim(), sepAfter: ch });
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push({ text: cur.trim(), sepAfter: null });
+  return segments;
+}
+
+function tokenizeSimple(segment) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function extractVerb(segment) {
+  const tokens = tokenizeSimple(segment);
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      i++;
+      continue;
+    }
+    const base = path.posix.basename(tok);
+    if (PREFIX_WRAPPERS.has(base)) {
+      i++;
+      if (base === "sudo") {
+        while (i < tokens.length && tokens[i].startsWith("-")) {
+          const flag = tokens[i];
+          i++;
+          if (flag === "-u" || flag === "-g" || flag === "-p" || flag === "-C") i++;
+        }
+      } else {
+        while (i < tokens.length && tokens[i].startsWith("-")) i++;
+      }
+      continue;
+    }
+    return { verb: base, tokens: tokens.slice(i) };
+  }
+  return { verb: "", tokens: [] };
+}
+
+function hasStderrNullRedirect(segment) {
+  return /(?:^|\s)(?:2>|&>)\s*\/dev\/null\b/.test(segment);
+}
+
+function hasRealFileOutput(segment, tokens) {
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (tokens[i] === "-file" && tokens[i + 1] !== "/dev/stdout" && tokens[i + 1] !== "-") {
+      return true;
+    }
+  }
+  // Check stdout file redirect like `> /tmp/out` or `1>/tmp/out` (not `/dev/null` and not `2>`)
+  return /(?:^|[^2&])1?>\s*(?!\/dev\/null\b|&\d)\S+/.test(segment);
+}
+
+function isHeadOrLineSliceSed(verb, segment) {
+  if (verb === "head") return true;
+  if (verb === "sed") {
+    return /(?:-n\s+['"]?\s*1\s*,\s*\d+\s*p|['"]\s*1\s*,\s*\d+\s*p['"]|\b1\s*,\s*\d+\s*q\b)/.test(
+      segment,
+    );
+  }
+  return false;
+}
+
+export function evaluateWriteFootgun(tool, input) {
+  if (tool !== "write" && tool !== "edit") return { deny: false };
+  const text = tool === "write" ? input?.content : input?.newString;
+  if (typeof text !== "string" || !text) return { deny: false };
+
+  const hasActiveTap =
+    /\b(CGEvent\.tapCreate|CGEventTapCreate|CGEventTapCallBack)\b/.test(text) &&
+    !/\.listenOnly\b/.test(text);
+  const reposts = /\.(post|tapPostEvent)\s*\(|\bCGEventPost\s*\(/.test(text);
+  const hasSelfTag =
+    /\b(eventSourceUserData|kCGEventSourceUserData|setIntegerValueField|getIntegerValueField)\b/.test(
+      text,
+    );
+  if (hasActiveTap && reposts && !hasSelfTag) {
+    return {
+      deny: true,
+      message:
+        "[debug-guard] Active CGEventTap re-posting events without an eventSourceUserData self-tag causes an infinite feedback loop. Tag synthetic events and ignore tagged events, or use .listenOnly.",
+    };
+  }
+  return { deny: false };
+}
+
+/**
+ * Evaluate whether a shell command hides diagnostic stderr, blindly slices profiler output,
+ * mutates state from a read-only agent, or performs a high-risk host mutation.
+ */
+export function evaluateShellPermission(command, { agent } = {}) {
+  if (typeof command !== "string" || !command.trim()) {
+    return { effect: "allow", deny: false, ask: false };
+  }
+
+  const stripped = stripHeredocs(command);
+  const segments = splitShellSegments(stripped);
+
+  // Group into pipelines (segments joined by `|`)
+  const pipelines = [];
+  let currentPipeline = [];
+  for (const seg of segments) {
+    const info = { ...seg, ...extractVerb(seg.text) };
+    currentPipeline.push(info);
+    if (seg.sepAfter !== "|") {
+      pipelines.push(currentPipeline);
+      currentPipeline = [];
+    }
+  }
+  if (currentPipeline.length) pipelines.push(currentPipeline);
+
+  for (const pipe of pipelines) {
+    for (const seg of pipe) {
+      if (DIAGNOSTIC_VERBS.has(seg.verb) && hasStderrNullRedirect(seg.text)) {
+        return {
+          effect: "deny",
+          deny: true,
+          ask: false,
+          message:
+            `Diagnostic command "${seg.verb}" redirects stderr to /dev/null, which hides silent errors (permissions, flags, or shell builtins). Re-run without 2>/dev/null.`,
+        };
+      }
+    }
+
+    const profiler = pipe.find((seg) => PROFILER_VERBS.has(seg.verb));
+    if (profiler && pipe.length > 1) {
+      const hasAggregator = pipe.some((seg) => AGGREGATOR_VERBS.has(seg.verb));
+      const savesFile = hasRealFileOutput(profiler.text, profiler.tokens);
+      const hasBlindSlice = pipe.some((seg) => isHeadOrLineSliceSed(seg.verb, seg.text));
+      if (hasBlindSlice && !hasAggregator && !savesFile) {
+        return {
+          effect: "deny",
+          deny: true,
+          ask: false,
+          message:
+            `Profiler "${profiler.verb}" is piped straight to head/sed, which hides dominant threads and call-graph branches. Inspect the full summary, aggregate with awk/sort/uniq, or save to a temp file first.`,
+        };
+      }
+    }
+
+    if (READ_ONLY_AGENTS.has(agent)) {
+      for (const seg of pipe) {
+        if (isMutatingSegment(seg.verb, seg.tokens, seg.text)) {
+          return {
+            effect: "deny",
+            deny: true,
+            ask: false,
+            message: `Agent "${agent}" is read-only. Do not mutate files, processes, or system state during diagnosis; report the verified fix and verification command for the build agent.`,
+          };
+        }
+      }
+    }
+  }
+
+  const highRisk = evaluateHighRiskHostMutation(command, pipelines);
+  if (highRisk.ask) {
+    return { effect: "ask", deny: false, ask: true, message: highRisk.message };
+  }
+
+  return { effect: "allow", deny: false, ask: false };
+}
+
+function normalizeInput(tool, input) {
+  if (!input || typeof input !== "object") return String(input ?? "");
+  if (tool === "shell" && typeof input.command === "string") {
+    return input.command.trim().replace(/\s+/g, " ");
+  }
+  try {
+    const keys = Object.keys(input).sort();
+    const sorted = {};
+    for (const k of keys) sorted[k] = input[k];
+    return JSON.stringify(sorted);
+  } catch {
+    return String(input);
+  }
+}
+
+function isDiagnosticShellCommand(input) {
+  const cmd = input && typeof input.command === "string" ? input.command : "";
+  if (!cmd) return false;
+  if (cmd.includes("|")) return true;
+  for (const seg of splitShellSegments(cmd)) {
+    const { verb } = extractVerb(seg.text);
+    if (EMPTY_DIAG_VERBS.has(verb)) return true;
+  }
+  return false;
+}
+
+function getFixTarget(tool, input) {
+  if (tool === "edit" || tool === "write" || tool === "patch" || tool === "multiedit") {
+    const raw =
+      (input && typeof input === "object" && (input.filePath || input.path)) || "__file__";
+    const norm = String(raw);
+    if (/^\/(?:private\/)?tmp\//.test(norm)) return "__tmp_helper__";
+    return norm;
+  }
+  if (tool === "shell" && input && typeof input.command === "string") {
+    const cmd = stripHeredocs(input.command);
+    if (/\b(DYLD_INSERT_LIBRARIES|CGEventTap)\b/.test(input.command)) {
+      return "__system__";
+    }
+    for (const seg of splitShellSegments(cmd)) {
+      const { verb, tokens, text } = { text: seg.text, ...extractVerb(seg.text) };
+      if (isMutatingSegment(verb, tokens, text)) {
+        // Repo git commands and local test builds aren't host fix retries.
+        if (verb === "git" || verb === "swiftc" || verb === "clang" || verb === "cc") continue;
+        return "__system__";
+      }
+    }
+  }
+  return null;
+}
+
+function isCriticCall(tool, input) {
+  if (!input || typeof input !== "object") return false;
+  if (tool === "task" || tool === "subagent" || tool === "agent") {
+    return input.subagent_type === "critic" || input.agent === "critic";
+  }
+  if (tool === "execute" && typeof input.code === "string") {
+    return /\bcritic\b/.test(input.code);
+  }
+  return false;
+}
+
+/**
+ * Create a per-session sliding-window stuck, circuit-breaker, and compaction tracker.
+ */
+export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) {
+  const sessions = new Map();
+
+  function getSession(sessionID) {
+    let s = sessions.get(sessionID);
+    if (s) {
+      // Refresh LRU order
+      sessions.delete(sessionID);
+      sessions.set(sessionID, s);
+      return s;
+    }
+    s = {
+      step: 0,
+      history: [],
+      fixCycles: new Map(),
+      awaitingCheckTarget: null,
+      compactionCount: 0,
+      pendingCompactionNudge: false,
+      lastNudgeByType: Object.create(null),
+    };
+    sessions.set(sessionID, s);
+    if (sessions.size > maxSessions) {
+      const oldest = sessions.keys().next().value;
+      sessions.delete(oldest);
+    }
+    return s;
+  }
+
+  function resetSession(sessionID) {
+    if (!sessionID) return;
+    sessions.delete(sessionID);
+  }
+
+  function onUserPrompt(sessionID) {
+    if (!sessionID) return;
+    const s = sessions.get(sessionID);
+    if (!s) return;
+    // Clear per-turn transient loops, but preserve fixCycles and compactionCount
+    // so cross-turn hack-and-ask loops still trip the breaker.
+    s.history = [];
+    s.awaitingCheckTarget = null;
+    delete s.lastNudgeByType.repeated_errors;
+    delete s.lastNudgeByType.loop;
+    delete s.lastNudgeByType.empty_diag;
+  }
+
+  function recordCompaction(sessionID) {
+    if (!sessionID) return;
+    const s = getSession(sessionID);
+    s.compactionCount += 1;
+    if (s.compactionCount >= 2) {
+      s.pendingCompactionNudge = true;
+    }
+  }
+
+  function canNudge(s, type, cooldown = 2) {
+    const last = s.lastNudgeByType[type];
+    if (last === undefined) return true;
+    return s.step - last > cooldown;
+  }
+
+  function markNudged(s, type) {
+    s.lastNudgeByType[type] = s.step;
+  }
+
+  function recordToolAfter({ sessionID, tool, input, status, text, errorMessage }) {
+    if (!sessionID) return null;
+    const s = getSession(sessionID);
+    s.step += 1;
+
+    if (isCriticCall(tool, input) && status === "completed") {
+      s.fixCycles.clear();
+      s.awaitingCheckTarget = null;
+      delete s.lastNudgeByType.circuit_breaker;
+    }
+
+    let compactionNote = null;
+    if (s.pendingCompactionNudge && status === "completed") {
+      s.pendingCompactionNudge = false;
+      compactionNote =
+        `[debug-guard] Session has auto-compacted ${s.compactionCount}x — local 35B context degrades after 2+ compactions. ` +
+        "Summarize (goal, verified facts, disproven list, repro command) and continue in a fresh session.";
+    }
+    const withCompaction = (msg) =>
+      compactionNote ? (msg ? `${msg}\n\n${compactionNote}` : compactionNote) : msg;
+
+    const sig = `${tool}:${normalizeInput(tool, input)}`;
+    const isError = status === "error";
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    const isEmpty = !isError && trimmed.length === 0;
+    const fixTarget = getFixTarget(tool, input);
+    const isFix = fixTarget !== null;
+    const errorSig = isError ? String(errorMessage ?? "").slice(0, 120) : "";
+
+    if (isFix) {
+      if (s.awaitingCheckTarget !== fixTarget) {
+        s.fixCycles.set(fixTarget, (s.fixCycles.get(fixTarget) ?? 0) + 1);
+      }
+      s.awaitingCheckTarget = fixTarget;
+    } else {
+      s.awaitingCheckTarget = null;
+    }
+
+    s.history.push({ tool, sig, isError, isEmpty, isFix, errorSig, step: s.step });
+    if (s.history.length > windowSize) s.history.shift();
+
+    // 1. 3-Strikes circuit breaker (highest priority)
+    const maxTargetCycles = Math.max(0, ...s.fixCycles.values());
+    const errOrEmptyCount = s.history.filter((h) => h.isError || h.isEmpty).length;
+    const threeStrikesReady =
+      (maxTargetCycles >= 3 && !isFix) || (s.step >= 12 && errOrEmptyCount >= 4);
+    if (threeStrikesReady && canNudge(s, "circuit_breaker", 6)) {
+      markNudged(s, "circuit_breaker");
+      return withCompaction(
+        "[debug-guard] 3-strikes circuit breaker: stop patching and do NOT rationalize residual symptoms. " +
+          "List disproven hypotheses plus 2 competing hypotheses in a different subsystem/layer, " +
+          "or hand off only (symptom + raw evidence + disproven list) to the fresh-context critic subagent or ask the user.",
+      );
+    }
+
+    // 2. Repeated errors (>=3 errors in last 5 calls)
+    const recent5 = s.history.slice(-5);
+    const recentErrors = recent5.filter((h) => h.isError).length;
+    if (recentErrors >= 3 && canNudge(s, "repeated_errors")) {
+      markNudged(s, "repeated_errors");
+      return withCompaction(
+        `[debug-guard] ${recentErrors} of the last ${recent5.length} tool calls errored. ` +
+          "Stop retrying variations — inspect the exact error root cause or switch layer/tools.",
+      );
+    }
+
+    // 3. Mechanical / alternating loop
+    const recent4 = s.history.slice(-4);
+    if (recent4.length === 4) {
+      const [a, b, c, d] = recent4;
+      const alternating = a.sig === c.sig && b.sig === d.sig && a.sig !== b.sig;
+      if (alternating && canNudge(s, "loop")) {
+        markNudged(s, "loop");
+        return withCompaction(
+          "[debug-guard] Alternating loop detected (A->B->A->B). " +
+            "Step back, list what both actions failed to prove, and test a different hypothesis.",
+        );
+      }
+    }
+    const sameBadCount = recent4.filter(
+      (h) => h.sig === sig && (h.isError || h.isEmpty),
+    ).length;
+    if (sameBadCount >= 2 && canNudge(s, "loop")) {
+      markNudged(s, "loop");
+      return withCompaction(
+        `[debug-guard] Repeated identical "${tool}" call (${sameBadCount}x) with empty/error output. ` +
+          "Do not repeat the same call — change flags, remove stderr suppression, or verify command syntax.",
+      );
+    }
+
+    // 4. Empty diagnostic shell output
+    if (tool === "shell" && status === "completed" && isEmpty && isDiagnosticShellCommand(input)) {
+      const consecutiveEmpties = s.history
+        .slice(-2)
+        .filter((h) => h.tool === "shell" && h.isEmpty).length;
+      if (canNudge(s, "empty_diag")) {
+        markNudged(s, "empty_diag");
+        if (consecutiveEmpties >= 2) {
+          return withCompaction(
+            "[debug-guard] 2+ consecutive empty diagnostic shell outputs. " +
+              "Assume a silent failure, shell builtin collision (e.g., `type <cmd>`), or wrong predicate — verify stderr/exit code before proceeding.",
+          );
+        }
+        return withCompaction(
+          "[debug-guard] Empty output from diagnostic shell command. " +
+            "Do not assume 'nothing found' — check exit status, stderr, quoting, and `type <cmd>`.",
+        );
+      }
+    }
+
+    return withCompaction(null);
+  }
+
+  return {
+    resetSession,
+    onUserPrompt,
+    recordCompaction,
+    recordToolAfter,
+  };
+}
+
+/**
+ * Return a new tool result object with `note` appended to its visible content/output.
+ */
+export function appendNudgeToResult(result, note) {
+  if (!note) return result;
+  const base = result && typeof result === "object" ? { ...result } : {};
+
+  if (Array.isArray(base.content)) {
+    const next = base.content.map((part) => (part && typeof part === "object" ? { ...part } : part));
+    for (let i = next.length - 1; i >= 0; i--) {
+      if (next[i]?.type === "text" && typeof next[i].text === "string") {
+        next[i] = { ...next[i], text: next[i].text ? `${next[i].text}\n\n${note}` : note };
+        base.content = next;
+        return base;
+      }
+    }
+    next.push({ type: "text", text: note });
+    base.content = next;
+    return base;
+  }
+
+  if (typeof base.content === "string") {
+    base.content = base.content ? `${base.content}\n\n${note}` : note;
+    return base;
+  }
+
+  if (typeof base.output === "string") {
+    base.output = base.output ? `${base.output}\n\n${note}` : note;
+    return base;
+  }
+
+  base.content = note;
+  return base;
+}

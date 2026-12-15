@@ -1,0 +1,13 @@
+{
+  "name": "opencode-debug-guard",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "scripts": {
+    "test": "node --test ./guard.test.mjs"
+  }
+}
