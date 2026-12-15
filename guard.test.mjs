@@ -48,8 +48,8 @@ test("evaluateShellPermission allows normal commands, aggregated profilers, and 
   }
 });
 
-test("evaluateShellPermission enforces read-only shell commands for debug and critic agents", () => {
-  for (const agent of ["debug", "critic"]) {
+test("evaluateShellPermission enforces read-only shell commands for critic agent", () => {
+  for (const agent of ["critic"]) {
     for (const cmd of [
       "osascript -e 'quit app \"Stats\"'",
       "kill 174",

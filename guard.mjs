@@ -31,7 +31,7 @@ const EMPTY_DIAG_VERBS = new Set([
 
 const PREFIX_WRAPPERS = new Set(["sudo", "env", "command", "nohup", "time"]);
 
-export const READ_ONLY_AGENTS = new Set(["debug", "critic"]);
+export const READ_ONLY_AGENTS = new Set(["critic"]);
 
 export const PRUNED_OPENCODE_SKILLS = new Set([
   "brandkit",
