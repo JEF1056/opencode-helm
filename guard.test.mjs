@@ -6,12 +6,16 @@ import path from "node:path";
 import plugin from "./index.mjs";
 import {
   PRUNED_OPENCODE_SKILLS,
+  READ_ONLY_AGENTS,
+  SUBAGENT_TOOL_GUIDANCE,
   appendNudgeToResult,
   createSessionModeTracker,
   createStuckTracker,
+  enrichSubagentDescription,
   evaluateShellPermission,
   evaluateWriteFootgun,
   healEditInput,
+  isPlainFileInspectShell,
 } from "./guard.mjs";
 
 test("evaluateShellPermission denies stderr suppression on diagnostic commands", () => {
@@ -445,6 +449,7 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
       ["ponytail", { id: "ponytail" }],
     ]);
     const hooks = {};
+    const tools = new Map([["subagent", { id: "subagent", description: "Spawn a subagent." }]]);
     const ctx = {
       skill: {
         async transform(fn) {
@@ -465,6 +470,14 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
         },
       },
       tool: {
+        async transform(fn) {
+          fn({
+            update: (id, cb) => {
+              const entry = tools.get(id);
+              if (entry) cb(entry);
+            },
+          });
+        },
         async hook(name, cb) {
           hooks[`tool.${name}`] = cb;
         },
@@ -474,6 +487,7 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
     await plugin.setup(ctx);
     assert.equal(skills.has("full-output-enforcement"), false);
     assert.equal(skills.has("ponytail"), true);
+    assert.match(tools.get("subagent").description, /Proactively delegate instead of filling the main context/);
 
     const askEvent = { action: "shell", agent: "build", effect: "allow", metadata: { command: "sudo /tmp/clickbridge" } };
     hooks["permission.evaluate"](askEvent);
@@ -604,7 +618,7 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
       result: { content: "x".repeat(21000) },
     };
     hooks["tool.execute.after"](bigRead);
-    assert.match(bigRead.result.content, /consider delegating broad codebase, HAR, or log mining to the `explore` subagent/);
+    assert.match(bigRead.result.content, /delegate multi-file searches or large log\/file mining to the `explore` subagent/);
 
     for (const f of ["/repo/a.ts", "/repo/b.ts", "/repo/c.ts"]) {
       hooks["tool.execute.after"]({
@@ -1015,4 +1029,240 @@ test("createStuckTracker temporarily gates same file after 2 ignored 3-strikes t
   tracker.onUserPrompt("g1", "Try probing /tmp first instead");
   assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: file }).deny, false);
   assert.deepEqual(events.filter((e) => e.type === "circuit_breaker_gate").length, 2);
+});
+
+test("analyst is read-only, suppresses explore_tip inside subagents, and acts as scout for main agent", () => {
+  assert.equal(READ_ONLY_AGENTS.has("analyst"), true);
+  assert.equal(evaluateShellPermission("rm -rf /tmp/foo", { agent: "analyst" }).deny, true);
+  assert.equal(evaluateShellPermission("git status", { agent: "analyst" }).deny, false);
+
+  const events = [];
+  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
+
+  // Inside explore/analyst/critic subagents, huge reads must never emit explore_tip.
+  for (const agent of ["explore", "analyst", "critic"]) {
+    assert.equal(
+      tracker.recordToolAfter({
+        sessionID: `sub-${agent}`,
+        agent,
+        tool: "read",
+        input: { filePath: "/tmp/huge.log" },
+        status: "completed",
+        text: "x".repeat(60000),
+      }),
+      null,
+    );
+  }
+  assert.equal(events.some((e) => e.type === "explore_tip"), false);
+
+  // Calling analyst counts as a scout on the parent session.
+  tracker.recordToolAfter({
+    sessionID: "parent-a",
+    tool: "subagent",
+    input: { agent: "analyst", prompt: "analyze state machine" },
+    status: "completed",
+    text: "ok",
+  });
+  assert.equal(
+    tracker.recordToolAfter({
+      sessionID: "parent-a",
+      tool: "read",
+      input: { filePath: "/repo/big.ts" },
+      status: "completed",
+      text: "x".repeat(25000),
+    }),
+    null,
+  );
+});
+
+test("createStuckTracker fires explore_tip on breadth/consecutive reads and resets on user prompt", () => {
+  const events = [];
+  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
+
+  // 5 distinct non-empty reads trigger explore_tip on the 5th file even when each is small.
+  for (let i = 1; i <= 4; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({
+        sessionID: "b1",
+        agent: "build",
+        tool: "read",
+        input: { filePath: `/repo/f${i}.ts` },
+        status: "completed",
+        text: "small",
+      }),
+      null,
+    );
+  }
+  const fifth = tracker.recordToolAfter({
+    sessionID: "b1",
+    agent: "build",
+    tool: "read",
+    input: { filePath: "/repo/f5.ts" },
+    status: "completed",
+    text: "small",
+  });
+  assert.match(fifth, /`explore` subagent/);
+
+  // New user prompt resets exploration state so >=6 consecutive greps/reads on 1 file triggers again.
+  tracker.onUserPrompt("b1", "Now check why auth fails");
+  for (let i = 1; i <= 5; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({
+        sessionID: "b1",
+        agent: "build",
+        tool: "grep",
+        input: { pattern: `p${i}`, path: "/repo/auth.ts" },
+        status: "completed",
+        text: "match",
+      }),
+      null,
+    );
+  }
+  const sixth = tracker.recordToolAfter({
+    sessionID: "b1",
+    agent: "build",
+    tool: "glob",
+    input: { pattern: "**/*.ts" },
+    status: "completed",
+    text: "a.ts",
+  });
+  assert.match(sixth, /`analyst`/);
+  assert.equal(events.filter((e) => e.type === "explore_tip").length, 2);
+});
+
+test("createStuckTracker emits soft subagent budget checkpoints and resets on prompt", () => {
+  const events = [];
+  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
+
+  // Explore checkpoints at 25 and 40.
+  for (let i = 1; i <= 45; i += 1) {
+    const res = tracker.recordToolAfter({
+      sessionID: "exp1",
+      agent: "explore",
+      tool: "read",
+      input: { filePath: `/repo/f${i}.ts` },
+      status: "completed",
+      text: "line",
+    });
+    if (i === 25) assert.match(res, /Budget checkpoint \(25 tool calls\)/);
+    else if (i === 40) assert.match(res, /Wrap-up checkpoint \(40 tool calls/);
+    else assert.equal(res, null);
+  }
+
+  // Follow-up prompt resets subagent runSteps/checkpoints.
+  tracker.onUserPrompt("exp1", "One more check");
+  for (let i = 1; i <= 25; i += 1) {
+    const res = tracker.recordToolAfter({
+      sessionID: "exp1",
+      agent: "explore",
+      tool: "grep",
+      input: { pattern: `x${i}` },
+      status: "completed",
+      text: "hit",
+    });
+    if (i === 25) assert.match(res, /Budget checkpoint \(25 tool calls\)/);
+    else assert.equal(res, null);
+  }
+
+  // Critic checkpoint at 12; primary build never gets subagent budget checkpoints.
+  for (let i = 1; i <= 12; i += 1) {
+    const res = tracker.recordToolAfter({
+      sessionID: "crit1",
+      agent: "critic",
+      tool: "read",
+      input: { filePath: `/repo/c${i}.ts` },
+      status: "completed",
+      text: "ok",
+    });
+    if (i === 12) assert.match(res, /Budget checkpoint \(12 tool calls\)/);
+    else assert.equal(res, null);
+  }
+  for (let i = 1; i <= 30; i += 1) {
+    const res = tracker.recordToolAfter({
+      sessionID: "main1",
+      agent: "build",
+      tool: "edit",
+      input: { filePath: "/repo/app.ts" },
+      status: "completed",
+      text: "ok",
+    });
+    assert.equal(res, null);
+  }
+
+  assert.deepEqual(
+    events.filter((e) => e.type === "budget_tip").map((e) => `${e.agent}:${e.threshold}`),
+    ["explore:25", "explore:40", "explore:25", "critic:12"],
+  );
+});
+
+test("isPlainFileInspectShell and native_tool_tip nudge plain shell file reads without false positives", () => {
+  for (const cmd of [
+    "sed -n '634160,634260p' /tmp/dbclient/frame1.beauty.js",
+    "grep -n PKTTYPE /tmp/dbclient/frame1.beauty.js | head -40",
+    "cat src/index.ts",
+    "tail -n 50 /tmp/run.log",
+    "find src -name '*.ts'",
+    "sed -n '1,20p' a.js; echo ===; grep -n foo b.js",
+  ]) {
+    assert.equal(isPlainFileInspectShell(cmd), true, `expected true: ${cmd}`);
+  }
+
+  for (const cmd of [
+    "python3 -c 'print(1)'",
+    "node /tmp/extract.mjs",
+    "jq '.log.entries | length' capture.har",
+    "awk '/PKTTYPE/ {print NR}' /tmp/frame1.js | sort | uniq -c",
+    "git diff HEAD~1",
+    "git status",
+    "ps aux | grep opencode",
+    "grep -rn foo /dir | wc -l",
+    "sed -i '' 's/a/b/' /tmp/foo.txt",
+    "cat <<'EOF'\nhello\nEOF",
+  ]) {
+    assert.equal(isPlainFileInspectShell(cmd), false, `expected false: ${cmd}`);
+  }
+
+  const events = [];
+  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
+  assert.equal(
+    tracker.recordToolAfter({
+      sessionID: "nt1",
+      agent: "explore",
+      tool: "shell",
+      input: { command: "sed -n '1,50p' /tmp/a.js" },
+      status: "completed",
+      text: "code",
+    }),
+    null,
+  );
+  const second = tracker.recordToolAfter({
+    sessionID: "nt1",
+    agent: "explore",
+    tool: "shell",
+    input: { command: "grep -n foo /tmp/a.js" },
+    status: "completed",
+    text: "12:foo",
+  });
+  assert.match(second, /Prefer built-in read/);
+
+  // Cooldown suppresses 3rd consecutive plain shell inspect; real python3/awk never trigger it.
+  assert.equal(
+    tracker.recordToolAfter({
+      sessionID: "nt1",
+      agent: "explore",
+      tool: "shell",
+      input: { command: "head -30 /tmp/a.js" },
+      status: "completed",
+      text: "top",
+    }),
+    null,
+  );
+  assert.equal(events.filter((e) => e.type === "native_tool_tip").length, 1);
+});
+
+test("enrichSubagentDescription appends proactive delegation guidance idempotently", () => {
+  const base = "Spawns an agent in a child session.";
+  const once = enrichSubagentDescription(base);
+  assert.equal(once.includes(SUBAGENT_TOOL_GUIDANCE), true);
+  assert.equal(enrichSubagentDescription(once), once);
 });

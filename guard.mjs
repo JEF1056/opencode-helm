@@ -33,7 +33,36 @@ const EMPTY_DIAG_VERBS = new Set([
 
 const PREFIX_WRAPPERS = new Set(["sudo", "env", "command", "nohup", "time"]);
 
-export const READ_ONLY_AGENTS = new Set(["critic", "explore"]);
+export const READ_ONLY_AGENTS = new Set(["critic", "explore", "analyst"]);
+
+export const SUBAGENT_TOOL_GUIDANCE = [
+  "Proactively delegate instead of filling the main context (parallelize up to 2-3 independent calls on ml-1):",
+  "- explore (#low): fast multi-file search, symbol lookup, or scanning large logs/files (>500 lines).",
+  "- analyst (#high): deep, complex, or ambiguous read-only investigation where low-reasoning scouting is not enough.",
+  "- critic (#high): fresh-context verification before finalizing a non-trivial diagnosis or multi-file/state-machine diff.",
+  "- general (#high): independent parallel implementation slices on disjoint files.",
+  "When background subagent findings are needed before editing, yield and wait instead of coding blind.",
+].join("\n");
+
+export function enrichSubagentDescription(description) {
+  if (typeof description !== "string" || !description) return SUBAGENT_TOOL_GUIDANCE;
+  if (description.includes("Proactively delegate")) return description;
+  return `${description}\n\n${SUBAGENT_TOOL_GUIDANCE}`;
+}
+
+const PLAIN_FILE_INSPECT_VERBS = new Set(["cat", "head", "tail", "sed", "nl", "grep", "rg", "find"]);
+const NON_PLAIN_SHELL_VERBS = new Set([
+  "python", "python3", "node", "jq", "awk", "perl", "ruby", "sqlite3", "git",
+  "curl", "ssh", "ps", "lsof", "log", "sample", "spindump", "powermetrics",
+  "osascript", "sort", "uniq", "wc", "diff", "comm", "xargs", "tar", "gzip",
+  "unzip", "strings", "file", "stat", "du", "df", "npm", "npx", "cargo",
+  "go", "swift", "pytest", "make", "cmake", "docker",
+]);
+const SUBAGENT_BUDGET_CHECKPOINTS = {
+  explore: [25, 40],
+  analyst: [35, 50],
+  critic: [12],
+};
 
 export const PRUNED_OPENCODE_SKILLS = new Set([
   "brandkit",
@@ -707,15 +736,48 @@ function getSubagentKind(tool, input) {
   if (!input || typeof input !== "object") return null;
   if (tool === "task" || tool === "subagent" || tool === "agent") {
     const kind = input.subagent_type || input.agent;
-    if (kind === "critic" || kind === "explore" || kind === "general") return kind;
+    if (kind === "critic" || kind === "explore" || kind === "analyst" || kind === "general") {
+      return kind;
+    }
     return null;
   }
   if (tool === "execute" && typeof input.code === "string") {
     if (/\bcritic\b/.test(input.code)) return "critic";
     if (/\bexplore\b/.test(input.code)) return "explore";
+    if (/\banalyst\b/.test(input.code)) return "analyst";
     if (/\bgeneral\b/.test(input.code)) return "general";
   }
   return null;
+}
+
+export function isPlainFileInspectShell(command) {
+  if (typeof command !== "string" || !command.trim()) return false;
+  if (/\$\(|`/.test(command)) return false;
+  const stripped = stripHeredocs(command);
+  const segments = splitShellSegments(stripped);
+  if (segments.length === 0) return false;
+  let hasInspectVerb = false;
+  for (const seg of segments) {
+    if (!seg.text) continue;
+    if (seg.text.includes("<<HEREDOC") || hasNonTempRedirect(seg.text)) return false;
+    const { verb, tokens } = extractVerb(seg.text);
+    if (!verb) return false;
+    if (NON_PLAIN_SHELL_VERBS.has(verb) || isMutatingSegment(verb, tokens, seg.text, command)) {
+      return false;
+    }
+    if (verb === "sed" && tokens.slice(1).some((t) => t === "-i" || t.startsWith("-i") || t === "--in-place")) {
+      return false;
+    }
+    if (verb === "find" && tokens.slice(1).some((t) => ["-delete", "-exec", "-execdir"].includes(t))) {
+      return false;
+    }
+    if (PLAIN_FILE_INSPECT_VERBS.has(verb)) {
+      hasInspectVerb = true;
+    } else if (verb !== "echo") {
+      return false;
+    }
+  }
+  return hasInspectVerb;
 }
 
 /**
@@ -750,6 +812,7 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     }
     s = {
       step: 0,
+      runSteps: 0,
       history: [],
       fixCycles: new Map(),
       breakerTripsByTarget: new Map(),
@@ -758,8 +821,11 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
       compactionCount: 0,
       pendingCompactionNudge: false,
       explorationChars: 0,
+      explorationFiles: new Set(),
+      consecutiveExploreCalls: 0,
       usedScout: false,
       exploreTipSent: false,
+      budgetCheckpointsSent: new Set(),
       editedFiles: new Set(),
       editCount: 0,
       diffTipSent: false,
@@ -816,9 +882,16 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     // Clear per-turn transient loops and any temporary same-file breaker gate on a user reply,
     // while preserving fixCycles so cross-turn 3-strikes still work.
     s.history = [];
+    s.runSteps = 0;
+    s.budgetCheckpointsSent.clear();
     s.awaitingCheckTarget = null;
     s.gatedTargets.clear();
     s.breakerTripsByTarget.clear();
+    s.usedScout = false;
+    s.exploreTipSent = false;
+    s.explorationChars = 0;
+    s.explorationFiles.clear();
+    s.consecutiveExploreCalls = 0;
     delete s.lastNudgeByType.repeated_errors;
     delete s.lastNudgeByType.loop;
     delete s.lastNudgeByType.empty_diag;
@@ -830,6 +903,8 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     const s = getSession(sessionID);
     s.compactionCount += 1;
     s.explorationChars = 0;
+    s.explorationFiles.clear();
+    s.consecutiveExploreCalls = 0;
     s.exploreTipSent = false;
     if (s.compactionCount >= 2) {
       s.pendingCompactionNudge = true;
@@ -846,10 +921,11 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     s.lastNudgeByType[type] = s.step;
   }
 
-  function recordToolAfter({ sessionID, tool, input, status, text, errorMessage }) {
+  function recordToolAfter({ sessionID, agent = null, tool, input, status, text, errorMessage }) {
     if (!sessionID) return null;
     const s = getSession(sessionID);
     s.step += 1;
+    s.runSteps += 1;
 
     const subKind = status === "completed" ? getSubagentKind(tool, input) : null;
     if (subKind === "critic") {
@@ -861,9 +937,11 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
       s.editedFiles.clear();
       s.editCount = 0;
       s.diffTipSent = false;
-    } else if (subKind === "explore" || subKind === "general") {
+    } else if (subKind === "explore" || subKind === "analyst" || subKind === "general") {
       s.usedScout = true;
       s.explorationChars = 0;
+      s.explorationFiles.clear();
+      s.consecutiveExploreCalls = 0;
     }
 
     let compactionNote = null;
@@ -884,23 +962,69 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     const errorSig = isError ? String(errorMessage ?? "").slice(0, 120) : "";
 
     const extraTips = [];
-    if (
-      status === "completed" &&
-      !isError &&
-      !s.usedScout &&
-      !s.exploreTipSent &&
-      (tool === "read" || tool === "grep" || tool === "shell")
-    ) {
-      s.explorationChars += trimmed.length;
-      if (trimmed.length >= 20000 || s.explorationChars >= 45000) {
-        s.exploreTipSent = true;
-        onEvent?.("explore_tip", {
-          sessionID,
-          chars: s.explorationChars,
-          lastChars: trimmed.length,
-        });
+    const isReadOnlySubagent = READ_ONLY_AGENTS.has(agent);
+    if (status === "completed" && !isError && !isReadOnlySubagent) {
+      if (tool === "edit" || tool === "write" || tool === "patch" || tool === "multiedit") {
+        s.consecutiveExploreCalls = 0;
+      } else if ((tool === "read" || tool === "grep" || tool === "glob") && trimmed.length > 0) {
+        s.consecutiveExploreCalls += 1;
+        const fp = input && typeof input === "object" ? input.filePath ?? input.path : null;
+        if (typeof fp === "string" && fp) s.explorationFiles.add(fp);
+      }
+      if (tool === "read" || tool === "grep" || tool === "shell") {
+        s.explorationChars += trimmed.length;
+      }
+      if (!s.usedScout && !s.exploreTipSent) {
+        const hitVolume =
+          (tool === "read" || tool === "grep" || tool === "shell") &&
+          (trimmed.length >= 16000 || s.explorationChars >= 32000);
+        const hitBreadth = s.explorationFiles.size >= 5 || s.consecutiveExploreCalls >= 6;
+        if (hitVolume || hitBreadth) {
+          s.exploreTipSent = true;
+          onEvent?.("explore_tip", {
+            sessionID,
+            chars: s.explorationChars,
+            lastChars: trimmed.length,
+            files: s.explorationFiles.size,
+            calls: s.consecutiveExploreCalls,
+          });
+          extraTips.push(
+            "[debug-guard] Tip: you are doing broad or heavy exploration inline — delegate multi-file searches or large log/file mining to the `explore` subagent (#low), or deep/ambiguous investigation to `analyst` (#high) (up to 2-3 in parallel on ml-1) to keep the main context lean.",
+          );
+        }
+      }
+    }
+
+    const budgetThresholds = status === "completed" ? SUBAGENT_BUDGET_CHECKPOINTS[agent] : null;
+    if (budgetThresholds) {
+      for (let i = 0; i < budgetThresholds.length; i += 1) {
+        const threshold = budgetThresholds[i];
+        if (s.runSteps >= threshold && !s.budgetCheckpointsSent.has(threshold)) {
+          s.budgetCheckpointsSent.add(threshold);
+          onEvent?.("budget_tip", { sessionID, agent, step: s.runSteps, threshold });
+          if (i === budgetThresholds.length - 1 && budgetThresholds.length > 1) {
+            extraTips.push(
+              `[debug-guard] Wrap-up checkpoint (${s.runSteps} tool calls, approaching step limit): stop chasing new branches, synthesize verified findings with exact file:line citations, and return to the parent (it can send a follow-up if needed).`,
+            );
+          } else {
+            extraTips.push(
+              `[debug-guard] Budget checkpoint (${s.runSteps} tool calls): parallelize remaining reads/greps or use one short python3/node script for large structured files; if you already have solid findings or hit diminishing returns, synthesize and return them now.`,
+            );
+          }
+          break;
+        }
+      }
+    }
+
+    const isPlainFileInspect =
+      tool === "shell" && status === "completed" && !isError && isPlainFileInspectShell(input?.command);
+    if (isPlainFileInspect) {
+      const plainInspectCount = s.history.filter((h) => h.isPlainFileInspect).length + 1;
+      if (plainInspectCount >= 2 && canNudge(s, "native_tool_tip", 5)) {
+        markNudged(s, "native_tool_tip");
+        onEvent?.("native_tool_tip", { sessionID, agent: agent ?? null, count: plainInspectCount });
         extraTips.push(
-          "[debug-guard] Tip: large raw outputs are filling the main context; consider delegating broad codebase, HAR, or log mining to the `explore` subagent (fits ml-1's 3 slots) so raw dumps stay out of this thread.",
+          "[debug-guard] Prefer built-in read (with offset/limit), grep, and glob over repeated shell cat/head/tail/sed/grep/find — parallelize independent calls in one turn, or use one short python3/node script for structured extraction.",
         );
       }
     }
@@ -953,7 +1077,7 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
       }
     }
 
-    s.history.push({ tool, sig, isError, isEmpty, isEmptyDiag, isFix, errorSig, step: s.step });
+    s.history.push({ tool, sig, isError, isEmpty, isEmptyDiag, isFix, isPlainFileInspect, errorSig, step: s.step });
     if (s.history.length > windowSize) s.history.shift();
 
     // 1. 3-Strikes circuit breaker (highest priority)

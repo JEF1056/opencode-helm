@@ -6,6 +6,7 @@ import {
   appendNudgeToResult,
   createSessionModeTracker,
   createStuckTracker,
+  enrichSubagentDescription,
   evaluateShellPermission,
   evaluateWriteFootgun,
   healEditInput,
@@ -58,6 +59,18 @@ export default {
       await ctx.skill.transform((editor) => {
         for (const id of PRUNED_OPENCODE_SKILLS) {
           if (editor.get(id)) editor.remove(id);
+        }
+      });
+    }
+
+    if (typeof ctx.tool?.transform === "function") {
+      await ctx.tool.transform((editor) => {
+        if (typeof editor.update === "function") {
+          editor.update("subagent", (tool) => {
+            if (tool && typeof tool.description === "string") {
+              tool.description = enrichSubagentDescription(tool.description);
+            }
+          });
         }
       });
     }
@@ -194,6 +207,7 @@ export default {
         const footgun = evaluateWriteFootgun(event.tool, event.input);
         const nudge = tracker.recordToolAfter({
           sessionID: event.sessionID,
+          agent: event.agent,
           tool: event.tool,
           input: event.input,
           status: event.status,
