@@ -833,7 +833,6 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
       seqEditFile: null,
       seqEditCount: 0,
       pinnedDirectives: [],
-      pinnedConstraints: [],
       lastNudgeByType: Object.create(null),
     };
     sessions.set(sessionID, s);
@@ -849,27 +848,8 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     sessions.delete(sessionID);
   }
 
-  const CONSTRAINT_LINE_RE =
-    /\b(do not|don't|never|must not|cannot|forbid|prohibit|strictly|only\s+(?:the\s+)?(?:live|remote|prod|production))\b/i;
-
-  function pinConstraintLines(s, text) {
-    if (typeof text !== "string") return;
-    for (const rawLine of text.split(/\r?\n/)) {
-      let clean = rawLine.trim().replace(/^[-*•\d.)]+\s*/, "").replace(/\s+/g, " ");
-      if (clean.length < 15 || clean.endsWith(":")) continue;
-      if (!CONSTRAINT_LINE_RE.test(clean)) continue;
-      if (clean.length > 220) clean = `${clean.slice(0, 217)}...`;
-      if (s.pinnedConstraints.some((c) => c === clean || c.includes(clean))) continue;
-      s.pinnedConstraints.push(clean);
-      if (s.pinnedConstraints.length > 6) {
-        s.pinnedConstraints.shift();
-      }
-    }
-  }
-
   function pinDirective(s, text) {
     if (typeof text !== "string") return;
-    pinConstraintLines(s, text);
     let normalized = text.trim().replace(/\s+/g, " ");
     if (!normalized || normalized.length < 15 || /^\/(?:go|plan|debug|verify)\s*$/i.test(normalized)) {
       return;
@@ -894,12 +874,6 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     if (!sessionID) return [];
     const s = sessions.get(sessionID);
     return s ? [...s.pinnedDirectives] : [];
-  }
-
-  function getPinnedConstraints(sessionID) {
-    if (!sessionID) return [];
-    const s = sessions.get(sessionID);
-    return s ? [...s.pinnedConstraints] : [];
   }
 
   function onUserPrompt(sessionID, text = "") {
@@ -1285,7 +1259,6 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     resetSession,
     onUserPrompt,
     getPinnedDirectives,
-    getPinnedConstraints,
     evaluateGatedEdit,
     recordCompaction,
     recordToolAfter,
@@ -1293,9 +1266,9 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
 }
 
 /**
- * Prepend inherited parent user directives/constraints to a subagent prompt (idempotent).
+ * Prepend inherited parent user directives to a subagent prompt (idempotent).
  */
-export function injectDirectivesIntoSubagentInput(input, directives = [], constraints = []) {
+export function injectDirectivesIntoSubagentInput(input, directives = []) {
   if (!input || typeof input !== "object" || typeof input.prompt !== "string" || !input.prompt.trim()) {
     return { injected: false };
   }
@@ -1303,7 +1276,7 @@ export function injectDirectivesIntoSubagentInput(input, directives = [], constr
     return { injected: false };
   }
   const merged = [];
-  for (const item of [...constraints, ...directives]) {
+  for (const item of directives) {
     if (typeof item !== "string") continue;
     const clean = item.trim();
     if (!clean) continue;
