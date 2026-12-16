@@ -679,7 +679,7 @@ function isDiagnosticShellCommand(input) {
 }
 
 function getFixTarget(tool, input) {
-  if (tool === "edit" || tool === "write" || tool === "patch" || tool === "multiedit") {
+  if (LOCKED_WRITE_TOOLS.has(tool)) {
     const raw =
       (input && typeof input === "object" && (input.filePath || input.path)) || "__file__";
     const norm = String(raw);
@@ -752,6 +752,8 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
       step: 0,
       history: [],
       fixCycles: new Map(),
+      breakerTripsByTarget: new Map(),
+      gatedTargets: new Set(),
       awaitingCheckTarget: null,
       compactionCount: 0,
       pendingCompactionNudge: false,
@@ -761,6 +763,7 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
       editedFiles: new Set(),
       editCount: 0,
       diffTipSent: false,
+      pinnedDirectives: [],
       lastNudgeByType: Object.create(null),
     };
     sessions.set(sessionID, s);
@@ -776,17 +779,50 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     sessions.delete(sessionID);
   }
 
-  function onUserPrompt(sessionID) {
-    if (!sessionID) return;
+  function pinDirective(s, text) {
+    if (typeof text !== "string") return;
+    let normalized = text.trim().replace(/\s+/g, " ");
+    if (!normalized || normalized.length < 15 || /^\/(?:go|plan|debug|verify)\s*$/i.test(normalized)) {
+      return;
+    }
+    normalized = normalized.replace(
+      /^Load the (?:plan-first|root-cause-debug) skill and (?:plan|investigate):\s*/i,
+      "",
+    );
+    if (normalized.length > 240) {
+      normalized = `${normalized.slice(0, 237)}...`;
+    }
+    if (!normalized || s.pinnedDirectives.includes(normalized)) return;
+    if (s.pinnedDirectives.length < 5) {
+      s.pinnedDirectives.push(normalized);
+    } else {
+      // Keep the initial session goal at [0] and the 4 latest follow-up directives.
+      s.pinnedDirectives = [s.pinnedDirectives[0], ...s.pinnedDirectives.slice(2), normalized];
+    }
+  }
+
+  function getPinnedDirectives(sessionID) {
+    if (!sessionID) return [];
     const s = sessions.get(sessionID);
-    if (!s) return;
-    // Clear per-turn transient loops, but preserve fixCycles and compactionCount
-    // so cross-turn hack-and-ask loops still trip the breaker.
+    return s ? [...s.pinnedDirectives] : [];
+  }
+
+  function onUserPrompt(sessionID, text = "") {
+    if (!sessionID) return;
+    const hasSession = sessions.has(sessionID);
+    const hasText = typeof text === "string" && text.trim().length > 0;
+    if (!hasSession && !hasText) return;
+    const s = getSession(sessionID);
+    // Clear per-turn transient loops and any temporary same-file breaker gate on a user reply,
+    // while preserving fixCycles so cross-turn 3-strikes still work.
     s.history = [];
     s.awaitingCheckTarget = null;
+    s.gatedTargets.clear();
+    s.breakerTripsByTarget.clear();
     delete s.lastNudgeByType.repeated_errors;
     delete s.lastNudgeByType.loop;
     delete s.lastNudgeByType.empty_diag;
+    pinDirective(s, text);
   }
 
   function recordCompaction(sessionID) {
@@ -818,6 +854,8 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     const subKind = status === "completed" ? getSubagentKind(tool, input) : null;
     if (subKind === "critic") {
       s.fixCycles.clear();
+      s.breakerTripsByTarget.clear();
+      s.gatedTargets.clear();
       s.awaitingCheckTarget = null;
       delete s.lastNudgeByType.circuit_breaker;
       s.editedFiles.clear();
@@ -923,15 +961,34 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     const errOrEmptyCount = s.history.filter((h) => h.isError || h.isEmptyDiag).length;
     const threeStrikesReady =
       (maxTargetCycles >= 3 && !isFix) || (s.step >= 12 && errOrEmptyCount >= 4);
-    if (threeStrikesReady && canNudge(s, "circuit_breaker", 6)) {
+    if (threeStrikesReady && canNudge(s, "circuit_breaker", 5)) {
       markNudged(s, "circuit_breaker");
+      const newlyGated = [];
       for (const [k, v] of s.fixCycles) {
-        if (v >= 3) s.fixCycles.delete(k);
+        if (v >= 3) {
+          s.fixCycles.delete(k);
+          if (isWorkspaceEditTarget(k)) {
+            const trips = (s.breakerTripsByTarget.get(k) ?? 0) + 1;
+            s.breakerTripsByTarget.set(k, trips);
+            if (trips >= 2) {
+              s.gatedTargets.add(k);
+              newlyGated.push(path.basename(k));
+              onEvent?.("circuit_breaker_gate", {
+                sessionID,
+                target: path.basename(k),
+                trips,
+              });
+            }
+          }
+        }
       }
+      const gateNotice = newlyGated.length
+        ? ` Edits to "${newlyGated.join('", "')}" are now temporarily gated until you invoke the \`critic\` subagent, switch to a different file/probe in /tmp, or get a reply from the user.`
+        : "";
       return withCompaction(
         "[debug-guard] 3-strikes circuit breaker: stop patching and do NOT rationalize residual symptoms. " +
           "List disproven hypotheses plus 2 competing hypotheses in a different subsystem/layer, " +
-          "or hand off only (symptom + raw evidence + disproven list) to the fresh-context critic subagent or ask the user.",
+          `or hand off only (symptom + raw evidence + disproven list) to the fresh-context critic subagent or ask the user.${gateNotice}`,
       );
     }
 
@@ -994,9 +1051,28 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     return withCompaction(null);
   }
 
+  function evaluateGatedEdit(sessionID, tool, input) {
+    if (!sessionID) return { deny: false };
+    const s = sessions.get(sessionID);
+    if (!s || s.gatedTargets.size === 0) return { deny: false };
+    if (!LOCKED_WRITE_TOOLS.has(tool)) return { deny: false };
+    const target = getFixTarget(tool, input);
+    if (target && isWorkspaceEditTarget(target) && s.gatedTargets.has(target)) {
+      return {
+        deny: true,
+        message:
+          `[debug-guard] Temporarily gated edits to "${path.basename(target)}" after 2 ignored 3-strikes circuit-breaker trips (6+ failed edit-check cycles on this file). ` +
+          "Stop patching it blindly — run a read-only probe, invoke the fresh-context `critic` subagent, write an isolated probe in /tmp, or ask the user. Calling `critic` or receiving a user message unlocks this file immediately.",
+      };
+    }
+    return { deny: false };
+  }
+
   return {
     resetSession,
     onUserPrompt,
+    getPinnedDirectives,
+    evaluateGatedEdit,
     recordCompaction,
     recordToolAfter,
   };

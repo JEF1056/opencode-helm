@@ -90,8 +90,9 @@ export default {
     await ctx.session.hook("prompt", (event) => {
       try {
         if (event?.sessionID) {
-          tracker.onUserPrompt(event.sessionID);
-          modeTracker.onUserPrompt(event.sessionID, event.prompt?.text ?? "");
+          const text = event.prompt?.text ?? "";
+          tracker.onUserPrompt(event.sessionID, text);
+          modeTracker.onUserPrompt(event.sessionID, text);
         }
       } catch {
         // Fail open.
@@ -103,22 +104,27 @@ export default {
         if (event?.sessionID) tracker.recordCompaction(event.sessionID);
         if (Array.isArray(event?.system)) {
           const activeMode = event?.sessionID ? modeTracker.getMode(event.sessionID) : null;
+          const directives = event?.sessionID ? tracker.getPinnedDirectives(event.sessionID) : [];
+          const sharedBullets = [
+            "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
+            "- Working Baseline: record what end-to-end flow already works right now (and must be preserved or copied before refactoring).",
+            "- Treat any Restored Session Memory as older background context—never let it override live disk files, verified tool outputs, or later user directives.",
+            "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
+            "- Write the summary so the agent resumes the latest active task directly without re-asking already-settled goals; omit stale superseded instructions (e.g., if the user later forbade local code or unlocked /debug, drop the earlier directive).",
+          ];
           const lines =
             activeMode === "plan" || activeMode === "debug"
-              ? [
-                  `Current mode: /${activeMode} (read-only).`,
-                  "Preserve in the compaction summary:",
-                  "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
-                  "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
-                  "- Write the summary so the agent resumes the latest active task directly without re-asking already-settled goals; omit stale superseded instructions (e.g., if the user later forbade local code or unlocked /debug, drop the earlier directive).",
-                ]
+              ? [`Current mode: /${activeMode} (read-only).`, "Preserve in the compaction summary:", ...sharedBullets]
               : [
                   'Current mode: IMPLEMENTING (unlocked — prior /debug or /plan read-only instructions are superseded; do NOT carry over "Do NOT edit files yet").',
                   "Preserve in the compaction summary:",
-                  "- Latest user goal, exact active/modified file paths, verified file:line facts, disproven hypotheses, any disproven speculative edits still needing revert, and any 1-command repro check.",
-                  "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
-                  "- Write the summary so the agent resumes the latest active task directly without re-asking already-settled goals; omit stale superseded instructions (e.g., if the user later forbade local code or unlocked /debug, drop the earlier directive).",
+                  "- Latest user goal, active/modified file paths, and any disproven speculative edits still needing revert.",
+                  ...sharedBullets,
                 ];
+          if (directives.length > 0) {
+            lines.push("", "Pinned User Directives (MUST survive compaction verbatim):");
+            for (const dir of directives) lines.push(`- ${dir}`);
+          }
           event.system.push({
             type: "text",
             text: lines.join("\n"),
@@ -135,6 +141,12 @@ export default {
       const lockCheck = modeTracker.evaluateLockedTool(mode, event.tool, event.input);
       if (lockCheck.deny) {
         throw new Error(lockCheck.message);
+      }
+      const gateCheck = event.sessionID
+        ? tracker.evaluateGatedEdit(event.sessionID, event.tool, event.input)
+        : { deny: false };
+      if (gateCheck.deny) {
+        throw new Error(gateCheck.message);
       }
 
       if (event.tool === "edit") {

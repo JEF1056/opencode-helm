@@ -496,10 +496,16 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
     /eventSourceUserData/,
   );
 
+  hooks["session.prompt"]({
+    sessionID: "smoke",
+    prompt: { text: "Do not read local src/server files during live debugging" },
+  });
   hooks["session.prompt"]({ sessionID: "smoke", prompt: { text: "/plan smoke lock" } });
   const compactPlanEvent = { sessionID: "smoke", system: [] };
   hooks["session.compaction"](compactPlanEvent);
   assert.match(compactPlanEvent.system[0].text, /Current mode: \/plan \(read-only\)/);
+  assert.match(compactPlanEvent.system[0].text, /Pinned User Directives/);
+  assert.match(compactPlanEvent.system[0].text, /Do not read local src\/server files/);
   assert.throws(
     () =>
       hooks["tool.execute.before"]({
@@ -522,10 +528,13 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
   hooks["session.compaction"](compactUnlockedEvent);
   assert.equal(compactUnlockedEvent.system.length, 1);
   assert.match(compactUnlockedEvent.system[0].text, /Current mode: IMPLEMENTING/);
-  assert.match(compactUnlockedEvent.system[0].text, /Exact active\/modified file paths/i);
+  assert.match(compactUnlockedEvent.system[0].text, /active\/modified file paths/i);
+  assert.match(compactUnlockedEvent.system[0].text, /Working Baseline:/);
+  assert.match(compactUnlockedEvent.system[0].text, /Restored Session Memory/);
   assert.match(compactUnlockedEvent.system[0].text, /native read\/grep\/edit\/write/);
   assert.match(compactUnlockedEvent.system[0].text, /resumes the latest active task directly/);
   assert.match(compactUnlockedEvent.system[0].text, /omit stale superseded instructions/);
+  assert.match(compactUnlockedEvent.system[0].text, /Do not read local src\/server files/);
 
   const afterEvent = {
     sessionID: "smoke",
@@ -616,14 +625,48 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
     hooks["tool.execute.after"](testRun);
     assert.match(testRun.result.content, /3 file\(s\) edited/);
 
+    // Trigger 2 ignored 3-strikes circuit-breaker trips on /repo/stuck.js -> gated in execute.before.
+    for (let i = 0; i < 6; i += 1) {
+      hooks["tool.execute.after"]({
+        sessionID: "smoke",
+        tool: "edit",
+        input: { filePath: "/repo/stuck.js", oldString: "1", newString: "2" },
+        status: "completed",
+        result: { content: "ok" },
+      });
+      hooks["tool.execute.after"]({
+        sessionID: "smoke",
+        tool: "shell",
+        input: { command: "node test.js" },
+        status: "completed",
+        result: { content: "FAIL: assertion failed" },
+      });
+    }
+    assert.throws(
+      () =>
+        hooks["tool.execute.before"]({
+          sessionID: "smoke",
+          tool: "edit",
+          input: { filePath: "/repo/stuck.js", oldString: "1", newString: "2" },
+        }),
+      /Temporarily gated edits to "stuck\.js"/,
+    );
+
     const telemetry = fs
       .readFileSync(eventsPath, "utf8")
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
     const names = telemetry.map((e) => e.event);
-    assert.deepEqual(names, ["question_unlock", "edit_healed", "explore_tip", "diff_tip"]);
+    assert.deepEqual(names, [
+      "question_unlock",
+      "edit_healed",
+      "explore_tip",
+      "diff_tip",
+      "circuit_breaker_gate",
+    ]);
     assert.equal(telemetry[1].reason, "indent-shift");
+    assert.equal(telemetry[4].target, "stuck.js");
   } finally {
     fs.rmSync(eventsPath, { force: true });
     if (prevEventsPath === undefined) delete process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
@@ -914,4 +957,62 @@ test("createStuckTracker emits one-shot non-blocking explore and multi-file diff
   const dtipAfterReset = tracker.recordToolAfter({ sessionID: "t2", tool: "shell", input: { command: "swift test" }, status: "completed", text: "ok" });
   assert.match(dtipAfterReset, /1 file\(s\) edited \(8 edits\)/);
   assert.deepEqual(events.map((e) => e.type), ["explore_tip", "diff_tip", "diff_tip"]);
+});
+
+test("createStuckTracker pins initial goal and latest directives across overflow", () => {
+  const tracker = createStuckTracker();
+  tracker.onUserPrompt("p1", "Load the plan-first skill and plan: Build a fast headless dungeon farm");
+  tracker.onUserPrompt("p1", "/go");
+  tracker.onUserPrompt("p1", "fix it");
+  tracker.onUserPrompt("p1", "Rule 1: never touch local instance");
+  tracker.onUserPrompt("p1", "Rule 2: do not read src/server/*.ts files");
+  tracker.onUserPrompt("p1", "Rule 3: use only the attached HAR file");
+  tracker.onUserPrompt("p1", "Rule 4: save working baseline before refactoring");
+  tracker.onUserPrompt("p1", "Rule 5: report materials and gear separately");
+
+  assert.deepEqual(tracker.getPinnedDirectives("p1"), [
+    "Build a fast headless dungeon farm",
+    "Rule 2: do not read src/server/*.ts files",
+    "Rule 3: use only the attached HAR file",
+    "Rule 4: save working baseline before refactoring",
+    "Rule 5: report materials and gear separately",
+  ]);
+});
+
+test("createStuckTracker temporarily gates same file after 2 ignored 3-strikes trips and unlocks on critic or user prompt", () => {
+  const events = [];
+  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
+  const file = "/repo/src/farm.js";
+
+  // Trip 1 (3 edit -> FAIL cycles): advisory only, file still writable.
+  for (let i = 0; i < 3; i += 1) {
+    tracker.recordToolAfter({ sessionID: "g1", tool: "edit", input: { filePath: file }, status: "completed", text: "ok" });
+    const out = tracker.recordToolAfter({ sessionID: "g1", tool: "shell", input: { command: "npm test" }, status: "completed", text: "FAIL" });
+    if (i === 2) assert.match(out, /3-strikes circuit breaker/);
+  }
+  assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: file }).deny, false);
+
+  // Trip 2 (3 more edit -> FAIL cycles on the exact same file): gates only that file.
+  for (let i = 0; i < 3; i += 1) {
+    tracker.recordToolAfter({ sessionID: "g1", tool: "edit", input: { filePath: file }, status: "completed", text: "ok" });
+    const out = tracker.recordToolAfter({ sessionID: "g1", tool: "shell", input: { command: "npm test" }, status: "completed", text: "FAIL" });
+    if (i === 2) assert.match(out, /temporarily gated/);
+  }
+  assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: file }).deny, true);
+  assert.equal(tracker.evaluateGatedEdit("g1", "write", { filePath: "/tmp/probe.js" }).deny, false);
+  assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: "/repo/src/other.js" }).deny, false);
+
+  // Critic clears the gate immediately.
+  tracker.recordToolAfter({ sessionID: "g1", tool: "subagent", input: { subagent_type: "critic", prompt: "audit" }, status: "completed", text: "REFUTED" });
+  assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: file }).deny, false);
+
+  // User prompt also clears a gate immediately.
+  for (let i = 0; i < 6; i += 1) {
+    tracker.recordToolAfter({ sessionID: "g1", tool: "edit", input: { filePath: file }, status: "completed", text: "ok" });
+    tracker.recordToolAfter({ sessionID: "g1", tool: "shell", input: { command: "npm test" }, status: "completed", text: "FAIL" });
+  }
+  assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: file }).deny, true);
+  tracker.onUserPrompt("g1", "Try probing /tmp first instead");
+  assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: file }).deny, false);
+  assert.deepEqual(events.filter((e) => e.type === "circuit_breaker_gate").length, 2);
 });
