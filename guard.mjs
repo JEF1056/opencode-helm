@@ -33,7 +33,7 @@ const EMPTY_DIAG_VERBS = new Set([
 
 const PREFIX_WRAPPERS = new Set(["sudo", "env", "command", "nohup", "time"]);
 
-export const READ_ONLY_AGENTS = new Set(["critic"]);
+export const READ_ONLY_AGENTS = new Set(["critic", "explore"]);
 
 export const PRUNED_OPENCODE_SKILLS = new Set([
   "brandkit",
@@ -703,26 +703,41 @@ function getFixTarget(tool, input) {
   return null;
 }
 
-function isCriticCall(tool, input) {
-  if (!input || typeof input !== "object") return false;
+function getSubagentKind(tool, input) {
+  if (!input || typeof input !== "object") return null;
   if (tool === "task" || tool === "subagent" || tool === "agent") {
-    return input.subagent_type === "critic" || input.agent === "critic";
+    const kind = input.subagent_type || input.agent;
+    if (kind === "critic" || kind === "explore" || kind === "general") return kind;
+    return null;
   }
   if (tool === "execute" && typeof input.code === "string") {
-    return /\bcritic\b/.test(input.code);
+    if (/\bcritic\b/.test(input.code)) return "critic";
+    if (/\bexplore\b/.test(input.code)) return "explore";
+    if (/\bgeneral\b/.test(input.code)) return "general";
   }
-  return false;
+  return null;
 }
 
 /**
- * Create a per-session sliding-window stuck, circuit-breaker, and compaction tracker.
+ * Create a per-session sliding-window stuck, circuit-breaker, compaction, and quality-tip tracker.
  */
 const CHECK_FAILURE_RE =
   /\b(FAIL|FAILED|FAILURE|AssertionError|Traceback|Segmentation fault|fatal error|command not found|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*)\b/i;
 const CHECK_PASS_CMD_RE =
   /\b(test\.sh|build\.sh|pytest|vitest|jest|mocha|cargo\s+(?:test|build|check)|go\s+test|npm\s+(?:test|run\s+(?:test|build))|swift\s+(?:test|build)|node\s+--test)\b/i;
+const BUILD_OR_TEST_CMD_RE =
+  /\b(test\.sh|build\.sh|test|build|pytest|cargo|npm\s+(?:test|run\s+build)|swift\s+(?:test|build)|go\s+test|node\s+--test|jest|vitest)\b/i;
 
-export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) {
+function isWorkspaceEditTarget(target) {
+  return (
+    Boolean(target) &&
+    target !== "__tmp_helper__" &&
+    target !== "__system__" &&
+    !target.includes("/.opencode/plan/")
+  );
+}
+
+export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent = null } = {}) {
   const sessions = new Map();
 
   function getSession(sessionID) {
@@ -740,6 +755,12 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
       awaitingCheckTarget: null,
       compactionCount: 0,
       pendingCompactionNudge: false,
+      explorationChars: 0,
+      usedScout: false,
+      exploreTipSent: false,
+      editedFiles: new Set(),
+      editCount: 0,
+      diffTipSent: false,
       lastNudgeByType: Object.create(null),
     };
     sessions.set(sessionID, s);
@@ -772,6 +793,8 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
     if (!sessionID) return;
     const s = getSession(sessionID);
     s.compactionCount += 1;
+    s.explorationChars = 0;
+    s.exploreTipSent = false;
     if (s.compactionCount >= 2) {
       s.pendingCompactionNudge = true;
     }
@@ -792,10 +815,17 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
     const s = getSession(sessionID);
     s.step += 1;
 
-    if (isCriticCall(tool, input) && status === "completed") {
+    const subKind = status === "completed" ? getSubagentKind(tool, input) : null;
+    if (subKind === "critic") {
       s.fixCycles.clear();
       s.awaitingCheckTarget = null;
       delete s.lastNudgeByType.circuit_breaker;
+      s.editedFiles.clear();
+      s.editCount = 0;
+      s.diffTipSent = false;
+    } else if (subKind === "explore" || subKind === "general") {
+      s.usedScout = true;
+      s.explorationChars = 0;
     }
 
     let compactionNote = null;
@@ -805,8 +835,6 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
         `[debug-guard] Session has auto-compacted ${s.compactionCount}x. ` +
         "Re-anchor on the latest user goal and verified facts; persist critical findings via the memory tool if needed, and keep working unless genuinely blocked (only suggest a fresh session to the user when you next pause if context is drifting).";
     }
-    const withCompaction = (msg) =>
-      compactionNote ? (msg ? `${msg}\n\n${compactionNote}` : compactionNote) : msg;
 
     const sig = `${tool}:${normalizeInput(tool, input)}`;
     const isError = status === "error";
@@ -816,6 +844,62 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
     const fixTarget = getFixTarget(tool, input);
     const isFix = fixTarget !== null;
     const errorSig = isError ? String(errorMessage ?? "").slice(0, 120) : "";
+
+    const extraTips = [];
+    if (
+      status === "completed" &&
+      !isError &&
+      !s.usedScout &&
+      !s.exploreTipSent &&
+      (tool === "read" || tool === "grep" || tool === "shell")
+    ) {
+      s.explorationChars += trimmed.length;
+      if (trimmed.length >= 20000 || s.explorationChars >= 45000) {
+        s.exploreTipSent = true;
+        onEvent?.("explore_tip", {
+          sessionID,
+          chars: s.explorationChars,
+          lastChars: trimmed.length,
+        });
+        extraTips.push(
+          "[debug-guard] Tip: large raw outputs are filling the main context; consider delegating broad codebase, HAR, or log mining to the `explore` subagent (fits ml-1's 3 slots) so raw dumps stay out of this thread.",
+        );
+      }
+    }
+
+    if (
+      status === "completed" &&
+      (tool === "edit" || tool === "write" || tool === "patch" || tool === "multiedit") &&
+      isWorkspaceEditTarget(fixTarget)
+    ) {
+      s.editedFiles.add(fixTarget);
+      s.editCount += 1;
+    }
+
+    if (
+      tool === "shell" &&
+      status === "completed" &&
+      !isError &&
+      !s.diffTipSent &&
+      (s.editedFiles.size >= 3 || s.editCount >= 8) &&
+      !CHECK_FAILURE_RE.test(trimmed) &&
+      BUILD_OR_TEST_CMD_RE.test(String(input?.command ?? ""))
+    ) {
+      s.diffTipSent = true;
+      onEvent?.("diff_tip", {
+        sessionID,
+        files: s.editedFiles.size,
+        edits: s.editCount,
+      });
+      extraTips.push(
+        `[debug-guard] Tip: ${s.editedFiles.size} file(s) edited (${s.editCount} edits) in this batch — before finishing, consider a quick git diff check (drop any disproven speculative edits) or a fresh-context critic review if you changed timing, state-machine, or core logic.`,
+      );
+    }
+
+    const withCompaction = (msg) => {
+      const parts = [msg, compactionNote, ...extraTips].filter(Boolean);
+      return parts.length ? parts.join("\n\n") : null;
+    };
 
     if (isFix) {
       s.awaitingCheckTarget = fixTarget;

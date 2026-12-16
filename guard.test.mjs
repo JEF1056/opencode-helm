@@ -270,16 +270,25 @@ test("createStuckTracker detects 3 errors in 5 calls", () => {
 test("createStuckTracker enforces per-target 3-strikes across prompts, ignores distinct repo edits, and clears on critic", () => {
   const tracker = createStuckTracker();
 
-  // Editing 4 different repo files is routine multi-file work, not a 3-strikes loop.
+  // Editing 4 different repo files is routine multi-file work, not a 3-strikes loop (diff_tip fires once at file 3).
   for (const f of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
     assert.equal(
       tracker.recordToolAfter({ sessionID: "s5", tool: "edit", input: { filePath: f }, status: "completed", text: "ok" }),
       null,
     );
-    assert.equal(
-      tracker.recordToolAfter({ sessionID: "s5", tool: "shell", input: { command: "npm test" }, status: "completed", text: "ok" }),
-      null,
-    );
+    const res = tracker.recordToolAfter({
+      sessionID: "s5",
+      tool: "shell",
+      input: { command: "npm test" },
+      status: "completed",
+      text: "ok",
+    });
+    if (f === "c.ts") {
+      assert.match(res, /3 file\(s\) edited/);
+      assert.doesNotMatch(res, /3-strikes circuit breaker/);
+    } else {
+      assert.equal(res, null);
+    }
   }
 
   // Editing the same file across 3 fix-verify cycles, even across a user prompt, trips the breaker.
@@ -425,44 +434,50 @@ test("PRUNED_OPENCODE_SKILLS removes conflicting/unused skills without touching 
 });
 
 test("plugin.setup wires skill, permission, session, and tool hooks", async () => {
-  const skills = new Map([
-    ["full-output-enforcement", { id: "full-output-enforcement" }],
-    ["ponytail", { id: "ponytail" }],
-  ]);
-  const hooks = {};
-  const ctx = {
-    skill: {
-      async transform(fn) {
-        fn({
-          get: (id) => skills.get(id),
-          remove: (id) => skills.delete(id),
-        });
-      },
-    },
-    permission: {
-      async hook(name, cb) {
-        hooks[`permission.${name}`] = cb;
-      },
-    },
-    session: {
-      async hook(name, cb) {
-        hooks[`session.${name}`] = cb;
-      },
-    },
-    tool: {
-      async hook(name, cb) {
-        hooks[`tool.${name}`] = cb;
-      },
-    },
-  };
+  const prevEventsPath = process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
+  const eventsPath = path.join(os.tmpdir(), `debug-guard-events-${process.pid}.jsonl`);
+  process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH = eventsPath;
+  fs.rmSync(eventsPath, { force: true });
 
-  await plugin.setup(ctx);
-  assert.equal(skills.has("full-output-enforcement"), false);
-  assert.equal(skills.has("ponytail"), true);
+  try {
+    const skills = new Map([
+      ["full-output-enforcement", { id: "full-output-enforcement" }],
+      ["ponytail", { id: "ponytail" }],
+    ]);
+    const hooks = {};
+    const ctx = {
+      skill: {
+        async transform(fn) {
+          fn({
+            get: (id) => skills.get(id),
+            remove: (id) => skills.delete(id),
+          });
+        },
+      },
+      permission: {
+        async hook(name, cb) {
+          hooks[`permission.${name}`] = cb;
+        },
+      },
+      session: {
+        async hook(name, cb) {
+          hooks[`session.${name}`] = cb;
+        },
+      },
+      tool: {
+        async hook(name, cb) {
+          hooks[`tool.${name}`] = cb;
+        },
+      },
+    };
 
-  const askEvent = { action: "shell", agent: "build", effect: "allow", metadata: { command: "sudo /tmp/clickbridge" } };
-  hooks["permission.evaluate"](askEvent);
-  assert.equal(askEvent.effect, "ask");
+    await plugin.setup(ctx);
+    assert.equal(skills.has("full-output-enforcement"), false);
+    assert.equal(skills.has("ponytail"), true);
+
+    const askEvent = { action: "shell", agent: "build", effect: "allow", metadata: { command: "sudo /tmp/clickbridge" } };
+    hooks["permission.evaluate"](askEvent);
+    assert.equal(askEvent.effect, "ask");
 
   const readEvent = { action: "shell", agent: "build", effect: "allow", metadata: { command: "tail -30 /tmp/clickbridge.err" } };
   hooks["permission.evaluate"](readEvent);
@@ -552,23 +567,67 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
     }),
   );
 
-  const tmpFile = path.join(os.tmpdir(), `debug-guard-heal-${process.pid}.js`);
-  fs.writeFileSync(tmpFile, "function demo() {\n    const x = 1;\n    return x;\n}\n", "utf8");
-  try {
-    const editEvent = {
+    const tmpFile = path.join(os.tmpdir(), `debug-guard-heal-${process.pid}.js`);
+    fs.writeFileSync(tmpFile, "function demo() {\n    const x = 1;\n    return x;\n}\n", "utf8");
+    try {
+      const editEvent = {
+        sessionID: "smoke",
+        tool: "edit",
+        input: {
+          filePath: tmpFile,
+          oldString: "  const x = 1;\n  return x;",
+          newString: "  const x = 2;\n  return x;",
+        },
+      };
+      hooks["tool.execute.before"](editEvent);
+      assert.equal(editEvent.input.oldString, "    const x = 1;\n    return x;");
+      assert.equal(editEvent.input.newString, "    const x = 2;\n    return x;");
+    } finally {
+      fs.rmSync(tmpFile, { force: true });
+    }
+
+    // Trigger explore_tip and diff_tip and verify telemetry events.jsonl captures all 4 events.
+    const bigRead = {
       sessionID: "smoke",
-      tool: "edit",
-      input: {
-        filePath: tmpFile,
-        oldString: "  const x = 1;\n  return x;",
-        newString: "  const x = 2;\n  return x;",
-      },
+      tool: "read",
+      input: { filePath: "/repo/huge.ts" },
+      status: "completed",
+      result: { content: "x".repeat(21000) },
     };
-    hooks["tool.execute.before"](editEvent);
-    assert.equal(editEvent.input.oldString, "    const x = 1;\n    return x;");
-    assert.equal(editEvent.input.newString, "    const x = 2;\n    return x;");
+    hooks["tool.execute.after"](bigRead);
+    assert.match(bigRead.result.content, /consider delegating broad codebase, HAR, or log mining to the `explore` subagent/);
+
+    for (const f of ["/repo/a.ts", "/repo/b.ts", "/repo/c.ts"]) {
+      hooks["tool.execute.after"]({
+        sessionID: "smoke",
+        tool: "edit",
+        input: { filePath: f, oldString: "1", newString: "2" },
+        status: "completed",
+        result: { content: "ok" },
+      });
+    }
+    const testRun = {
+      sessionID: "smoke",
+      tool: "shell",
+      input: { command: "npm test" },
+      status: "completed",
+      result: { content: "All 12 tests passed" },
+    };
+    hooks["tool.execute.after"](testRun);
+    assert.match(testRun.result.content, /3 file\(s\) edited/);
+
+    const telemetry = fs
+      .readFileSync(eventsPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const names = telemetry.map((e) => e.event);
+    assert.deepEqual(names, ["question_unlock", "edit_healed", "explore_tip", "diff_tip"]);
+    assert.equal(telemetry[1].reason, "indent-shift");
   } finally {
-    fs.rmSync(tmpFile, { force: true });
+    fs.rmSync(eventsPath, { force: true });
+    if (prevEventsPath === undefined) delete process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
+    else process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH = prevEventsPath;
   }
 });
 
@@ -790,4 +849,69 @@ test("evaluateShellPermission splits read-only vs mutating osascript and closes 
     ).effect,
     "ask",
   );
+});
+
+test("evaluateShellPermission enforces read-only rules on explore while allowing tmp scripts", () => {
+  assert.equal(evaluateShellPermission(`node -e "console.log(1)"`, { agent: "explore" }).deny, false);
+  assert.equal(evaluateShellPermission(`cat > /tmp/probe.py <<'EOF'\nprint(1)\nEOF`, { agent: "explore" }).deny, false);
+  assert.equal(evaluateShellPermission(`osascript -e 'tell application "Spotify" to return player state'`, { agent: "explore" }).deny, false);
+  assert.equal(evaluateShellPermission("rm -f src/app.ts", { agent: "explore" }).deny, true);
+  assert.equal(evaluateShellPermission("git commit -m test", { agent: "explore" }).deny, true);
+  assert.equal(evaluateShellPermission("echo hi > ./out.txt", { agent: "explore" }).deny, true);
+});
+
+test("createStuckTracker emits one-shot non-blocking explore and multi-file diff tips", () => {
+  const events = [];
+  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
+
+  // Small reads stay silent.
+  assert.equal(
+    tracker.recordToolAfter({ sessionID: "t1", tool: "read", input: { filePath: "a.ts" }, status: "completed", text: "x".repeat(5000) }),
+    null,
+  );
+  // Single >=20k read fires explore_tip once.
+  const tip1 = tracker.recordToolAfter({ sessionID: "t1", tool: "read", input: { filePath: "big.ts" }, status: "completed", text: "x".repeat(21000) });
+  assert.match(tip1, /`explore` subagent/);
+  assert.equal(
+    tracker.recordToolAfter({ sessionID: "t1", tool: "read", input: { filePath: "big2.ts" }, status: "completed", text: "x".repeat(25000) }),
+    null,
+  );
+
+  // Compaction resets exploration tracking, and calling explore/general silences future explore tips.
+  tracker.recordCompaction("t1");
+  tracker.recordToolAfter({ sessionID: "t1", tool: "subagent", input: { subagent_type: "explore", prompt: "mine log" }, status: "completed", text: "ok" });
+  assert.equal(
+    tracker.recordToolAfter({ sessionID: "t1", tool: "shell", input: { command: "node big.js" }, status: "completed", text: "y".repeat(50000) }),
+    null,
+  );
+
+  // Diff tip: 1-2 files and /tmp or plan writes stay silent; >=3 workspace files + passing test triggers once; critic resets.
+  for (const p of ["/tmp/scratch.js", `${os.homedir()}/.opencode/plan/p.md`, "/repo/one.ts", "/repo/two.ts"]) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "t2", tool: "edit", input: { filePath: p }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+  assert.equal(
+    tracker.recordToolAfter({ sessionID: "t2", tool: "shell", input: { command: "npm test" }, status: "completed", text: "2 passing" }),
+    null,
+  );
+  assert.equal(
+    tracker.recordToolAfter({ sessionID: "t2", tool: "edit", input: { filePath: "/repo/three.ts" }, status: "completed", text: "ok" }),
+    null,
+  );
+  const dtip = tracker.recordToolAfter({ sessionID: "t2", tool: "shell", input: { command: "npm test" }, status: "completed", text: "3 passing" });
+  assert.match(dtip, /3 file\(s\) edited/);
+  assert.equal(
+    tracker.recordToolAfter({ sessionID: "t2", tool: "shell", input: { command: "npm test" }, status: "completed", text: "3 passing" }),
+    null,
+  );
+
+  tracker.recordToolAfter({ sessionID: "t2", tool: "subagent", input: { subagent_type: "critic", prompt: "review diff" }, status: "completed", text: "PASS" });
+  for (let i = 0; i < 8; i += 1) {
+    tracker.recordToolAfter({ sessionID: "t2", tool: "edit", input: { filePath: "/repo/one.ts" }, status: "completed", text: "ok" });
+  }
+  const dtipAfterReset = tracker.recordToolAfter({ sessionID: "t2", tool: "shell", input: { command: "swift test" }, status: "completed", text: "ok" });
+  assert.match(dtipAfterReset, /1 file\(s\) edited \(8 edits\)/);
+  assert.deepEqual(events.map((e) => e.type), ["explore_tip", "diff_tip", "diff_tip"]);
 });

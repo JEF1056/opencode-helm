@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   PRUNED_OPENCODE_SKILLS,
   appendNudgeToResult,
@@ -7,6 +10,24 @@ import {
   evaluateWriteFootgun,
   healEditInput,
 } from "./guard.mjs";
+
+function logGuardEvent(event, detail = {}, sessionID = null) {
+  try {
+    if (process.env.OPENCODE_DEBUG_GUARD_TELEMETRY === "0") return;
+    const target =
+      process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH ||
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "events.jsonl");
+    const line = JSON.stringify({
+      ts: new Date().toISOString(),
+      sessionID,
+      event,
+      ...detail,
+    });
+    fs.appendFileSync(target, `${line}\n`, "utf8");
+  } catch {
+    // Telemetry must never throw or block tool execution.
+  }
+}
 
 function extractResultText(result) {
   if (!result || typeof result !== "object") return "";
@@ -25,7 +46,12 @@ export default {
   id: "debug-guard",
 
   async setup(ctx) {
-    const tracker = createStuckTracker();
+    const tracker = createStuckTracker({
+      onEvent: (type, detail) => {
+        const { sessionID: sid, ...rest } = detail || {};
+        logGuardEvent(type, rest, sid ?? null);
+      },
+    });
     const modeTracker = createSessionModeTracker();
 
     if (typeof ctx.skill?.transform === "function") {
@@ -117,6 +143,14 @@ export default {
           if (healed.healed && event.input && typeof event.input === "object") {
             event.input.oldString = healed.oldString;
             event.input.newString = healed.newString;
+            logGuardEvent(
+              "edit_healed",
+              {
+                reason: healed.reason,
+                file: path.basename(String(event.input.filePath ?? event.input.path ?? "")),
+              },
+              event.sessionID,
+            );
           }
         } catch {
           // Fail open on edit healing.
@@ -142,6 +176,7 @@ export default {
           const qUnlock = modeTracker.onQuestionResult(event.sessionID, event.input, event.result);
           if (qUnlock.unlocked) {
             unlockNote = `[debug-guard] Released /${qUnlock.previousMode} read-only lock after your approval.`;
+            logGuardEvent("question_unlock", { previousMode: qUnlock.previousMode }, event.sessionID);
           }
         }
         const footgun = evaluateWriteFootgun(event.tool, event.input);
