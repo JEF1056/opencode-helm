@@ -422,11 +422,45 @@ export function evaluateWriteFootgun(tool, input) {
   return { deny: false };
 }
 
+const SSH_ARG_FLAGS = new Set([
+  "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J",
+  "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+]);
+
+function extractWrappedCommand(verb, tokens) {
+  if (verb === "ssh") {
+    let i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i];
+      if (SSH_ARG_FLAGS.has(tok)) {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        i += 1;
+        continue;
+      }
+      const inner = tokens.slice(i + 1).join(" ").trim();
+      return inner || null;
+    }
+    return null;
+  }
+  if (verb === "sh" || verb === "bash" || verb === "zsh") {
+    for (let i = 1; i < tokens.length - 1; i++) {
+      if (/^-[a-zA-Z]*c$/.test(tokens[i])) {
+        return tokens[i + 1] || null;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Evaluate whether a shell command hides diagnostic stderr, blindly slices profiler output,
  * mutates state from a read-only agent, or performs a high-risk host mutation.
  */
-export function evaluateShellPermission(command, { agent } = {}) {
+export function evaluateShellPermission(command, options = {}) {
+  const { agent, _depth = 0 } = options;
   if (typeof command !== "string" || !command.trim()) {
     return { effect: "allow", deny: false, ask: false };
   }
@@ -485,6 +519,16 @@ export function evaluateShellPermission(command, { agent } = {}) {
             ask: false,
             message: `Agent "${agent}" is read-only. Do not mutate files, processes, or system state during diagnosis; report the verified fix and verification command for the build agent.`,
           };
+        }
+      }
+    }
+
+    if (_depth < 2) {
+      for (const seg of pipe) {
+        const inner = extractWrappedCommand(seg.verb, seg.tokens);
+        if (inner) {
+          const innerRes = evaluateShellPermission(inner, { ...options, _depth: _depth + 1 });
+          if (innerRes.deny) return innerRes;
         }
       }
     }

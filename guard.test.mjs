@@ -15,6 +15,8 @@ test("evaluateShellPermission denies stderr suppression on diagnostic commands",
     "sudo -n powermetrics --samplers gpu 2> /dev/null",
     "/usr/bin/log show --predicate 'process == \"WindowServer\"' &>/dev/null",
     "sample 174 3 2>/dev/null",
+    "ssh ml-2 'log show --last 3m --style compact 2>/dev/null | tail -20'",
+    "bash -c 'log show --last 2m 2>/dev/null'",
   ]) {
     const res = evaluateShellPermission(cmd);
     assert.equal(res.deny, true, `expected deny for: ${cmd}`);
@@ -27,6 +29,7 @@ test("evaluateShellPermission denies blind head/sed slicing of profilers", () =>
     "sudo -n sample WindowServer 3 | sed -n '1,60p'",
     "sample 174 3 | head -n 40",
     "spindump 174 5 | head -20",
+    "ssh ml-2 'sample 123 5 | head -20'",
   ]) {
     const res = evaluateShellPermission(cmd);
     assert.equal(res.deny, true, `expected deny for: ${cmd}`);
@@ -42,6 +45,7 @@ test("evaluateShellPermission allows normal commands, aggregated profilers, and 
     "sample 174 3 > /tmp/s.txt",
     "sample 174 3 -file /tmp/s.txt | head -n 20",
     "sample 174 3 | grep -i gesture | sort | uniq -c",
+    "ssh ml-2 'ls -l ~/.parsec/log.txt 2>/dev/null || echo absent'",
   ]) {
     const res = evaluateShellPermission(cmd);
     assert.equal(res.deny, false, `expected allow for: ${cmd}`);
