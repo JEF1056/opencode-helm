@@ -104,6 +104,7 @@ test("evaluateShellPermission enforces read-only shell commands for critic agent
     "rg CGEventTap src/",
     "pkill -f clickbridge",
     "rm -f /tmp/clickbridge",
+    "brew install jq",
   ]) {
     const res = evaluateShellPermission(cmd, { agent: "build" });
     assert.equal(res.deny, false, `expected no deny for: ${cmd}`);
@@ -118,6 +119,8 @@ test("evaluateShellPermission asks before high-risk host mutations on build agen
     "sudo chmod 755 /var/root /var/root/.parsec",
     "codesign --force --sign - /Applications/Parsec.app/Contents/MacOS/parsecd",
     "sudo installer -pkg /tmp/karabiner-vhid.pkg -target /",
+    "brew install --cask karabiner-elements",
+    "mas install 497799835",
     "sudo launchctl disable gui/501/com.parsec.app",
     "sudo DYLD_INSERT_LIBRARIES=/tmp/scklog.dylib /Applications/Parsec.app/Contents/MacOS/parsecd",
     "sudo /tmp/clickbridge",

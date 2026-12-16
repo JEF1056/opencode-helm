@@ -217,6 +217,17 @@ function evaluateHighRiskHostMutation(command, pipelines) {
           message: `[debug-guard] Installing a macOS .pkg ("installer -pkg") requires explicit user approval.`,
         };
       }
+      if (
+        (verb === "brew" &&
+          (tokens[1] === "install" || tokens[1] === "reinstall") &&
+          tokens.slice(2).includes("--cask")) ||
+        (verb === "mas" && tokens[1] === "install")
+      ) {
+        return {
+          ask: true,
+          message: `[debug-guard] Installing a macOS app/driver ("${verb} ${tokens[1]}") requires explicit user approval.`,
+        };
+      }
       if (verb === "systemextensionsctl" && ["reset", "developer", "uninstall"].includes(tokens[1] || "")) {
         return {
           ask: true,
