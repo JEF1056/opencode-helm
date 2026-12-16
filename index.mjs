@@ -120,6 +120,7 @@ export default {
           const directives = event?.sessionID ? tracker.getPinnedDirectives(event.sessionID) : [];
           const sharedBullets = [
             "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
+            "- Verified Facts vs Unverified Assumptions: separate facts directly proven by raw tool or test outputs from assumptions inherited from earlier summaries or helper scripts, and explicitly list any core user requirement still unmet or unverified.",
             "- Working Baseline: record what end-to-end flow already works right now (and must be preserved or copied before refactoring).",
             "- Treat any Restored Session Memory as older background context—never let it override live disk files, verified tool outputs, or later user directives.",
             "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",

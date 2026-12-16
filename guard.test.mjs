@@ -518,6 +518,7 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
   const compactPlanEvent = { sessionID: "smoke", system: [] };
   hooks["session.compaction"](compactPlanEvent);
   assert.match(compactPlanEvent.system[0].text, /Current mode: \/plan \(read-only\)/);
+  assert.match(compactPlanEvent.system[0].text, /Verified Facts vs Unverified Assumptions/);
   assert.match(compactPlanEvent.system[0].text, /Pinned User Directives/);
   assert.match(compactPlanEvent.system[0].text, /Do not read local src\/server files/);
   assert.throws(
@@ -970,7 +971,7 @@ test("createStuckTracker emits one-shot non-blocking explore and multi-file diff
   }
   const dtipAfterReset = tracker.recordToolAfter({ sessionID: "t2", tool: "shell", input: { command: "swift test" }, status: "completed", text: "ok" });
   assert.match(dtipAfterReset, /1 file\(s\) edited \(8 edits\)/);
-  assert.deepEqual(events.map((e) => e.type), ["explore_tip", "diff_tip", "diff_tip"]);
+  assert.deepEqual(events.map((e) => e.type), ["explore_tip", "diff_tip", "micro_edit_tip", "diff_tip"]);
 });
 
 test("createStuckTracker pins initial goal and latest directives across overflow", () => {
@@ -1182,7 +1183,7 @@ test("createStuckTracker emits soft subagent budget checkpoints and resets on pr
       sessionID: "main1",
       agent: "build",
       tool: "edit",
-      input: { filePath: "/repo/app.ts" },
+      input: { filePath: `/repo/app-${i}.ts` },
       status: "completed",
       text: "ok",
     });
@@ -1265,4 +1266,86 @@ test("enrichSubagentDescription appends proactive delegation guidance idempotent
   const once = enrichSubagentDescription(base);
   assert.equal(once.includes(SUBAGENT_TOOL_GUIDANCE), true);
   assert.equal(enrichSubagentDescription(once), once);
+});
+
+test("createStuckTracker emits probe_churn_tip at >=4 /tmp probes and resets on critic, analyst, or prompt", () => {
+  const events = [];
+  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
+
+  // Subagents never trigger probe_churn_tip.
+  for (let i = 1; i <= 5; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "sub-p", agent: "explore", tool: "write", input: { filePath: `/tmp/sub${i}.js` }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+
+  // First 3 distinct /tmp scripts stay silent; 4th triggers Premise check.
+  for (let i = 1; i <= 3; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: `/tmp/probe${i}.js` }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+  const fourth = tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: "/tmp/probe4.js" }, status: "completed", text: "ok" });
+  assert.match(fourth, /Premise check \(4 scratch scripts in \/tmp without an independent audit\)/);
+
+  // Cooldown suppresses immediate 5th; critic resets count + cooldown so 4 new probes fire again.
+  assert.equal(
+    tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: "/tmp/probe5.js" }, status: "completed", text: "ok" }),
+    null,
+  );
+  tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "subagent", input: { agent: "critic", prompt: "audit" }, status: "completed", text: "PASS" });
+  for (let i = 1; i <= 3; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "edit", input: { filePath: `/tmp/next${i}.js` }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+  const afterCritic = tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "edit", input: { filePath: "/tmp/next4.js" }, status: "completed", text: "ok" });
+  assert.match(afterCritic, /Premise check \(4 scratch scripts/);
+
+  // Analyst and user prompt also reset tmpProbeFiles.
+  tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "subagent", input: { agent: "analyst", prompt: "deep check" }, status: "completed", text: "ok" });
+  tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: "/tmp/post_a1.js" }, status: "completed", text: "ok" });
+  tracker.onUserPrompt("p1", "New angle");
+  for (let i = 1; i <= 3; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: `/tmp/post_u${i}.js` }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+  assert.equal(events.filter((e) => e.type === "probe_churn_tip").length, 2);
+});
+
+test("createStuckTracker emits micro_edit_tip at 6 sequential same-file edits and resets on shell check or file switch", () => {
+  const events = [];
+  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
+
+  // Interleaving a shell check resets sequential edit counter.
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "me1", agent: "build", tool: "edit", input: { filePath: "/repo/a.ts" }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+  tracker.recordToolAfter({ sessionID: "me1", agent: "build", tool: "shell", input: { command: "npm test" }, status: "completed", text: "ok" });
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "me1", agent: "build", tool: "edit", input: { filePath: "/repo/a.ts" }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+  // 6th sequential edit triggers micro_edit_tip.
+  const sixth = tracker.recordToolAfter({ sessionID: "me1", agent: "build", tool: "edit", input: { filePath: "/repo/a.ts" }, status: "completed", text: "ok" });
+  assert.match(sixth, /Batch check \(6 sequential edits to "a\.ts"/);
+
+  // Switching files resets counter.
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "me1", agent: "build", tool: "edit", input: { filePath: "/repo/b.ts" }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+  assert.equal(events.filter((e) => e.type === "micro_edit_tip").length, 1);
 });

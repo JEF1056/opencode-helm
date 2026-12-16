@@ -829,6 +829,9 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
       editedFiles: new Set(),
       editCount: 0,
       diffTipSent: false,
+      tmpProbeFiles: new Set(),
+      seqEditFile: null,
+      seqEditCount: 0,
       pinnedDirectives: [],
       lastNudgeByType: Object.create(null),
     };
@@ -892,9 +895,14 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     s.explorationChars = 0;
     s.explorationFiles.clear();
     s.consecutiveExploreCalls = 0;
+    s.tmpProbeFiles.clear();
+    s.seqEditFile = null;
+    s.seqEditCount = 0;
     delete s.lastNudgeByType.repeated_errors;
     delete s.lastNudgeByType.loop;
     delete s.lastNudgeByType.empty_diag;
+    delete s.lastNudgeByType.probe_churn_tip;
+    delete s.lastNudgeByType.micro_edit_tip;
     pinDirective(s, text);
   }
 
@@ -934,10 +942,25 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
       s.gatedTargets.clear();
       s.awaitingCheckTarget = null;
       delete s.lastNudgeByType.circuit_breaker;
+      delete s.lastNudgeByType.probe_churn_tip;
+      delete s.lastNudgeByType.micro_edit_tip;
       s.editedFiles.clear();
       s.editCount = 0;
       s.diffTipSent = false;
-    } else if (subKind === "explore" || subKind === "analyst" || subKind === "general") {
+      s.tmpProbeFiles.clear();
+      s.seqEditFile = null;
+      s.seqEditCount = 0;
+    } else if (subKind === "analyst") {
+      s.usedScout = true;
+      s.explorationChars = 0;
+      s.explorationFiles.clear();
+      s.consecutiveExploreCalls = 0;
+      delete s.lastNudgeByType.probe_churn_tip;
+      delete s.lastNudgeByType.micro_edit_tip;
+      s.tmpProbeFiles.clear();
+      s.seqEditFile = null;
+      s.seqEditCount = 0;
+    } else if (subKind === "explore" || subKind === "general") {
       s.usedScout = true;
       s.explorationChars = 0;
       s.explorationFiles.clear();
@@ -1036,6 +1059,46 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12, onEvent
     ) {
       s.editedFiles.add(fixTarget);
       s.editCount += 1;
+    }
+
+    if (status === "completed" && !isError && !isReadOnlySubagent) {
+      if (tool === "edit" || tool === "write" || tool === "patch" || tool === "multiedit") {
+        const rawPath =
+          input && typeof input === "object" ? String(input.filePath ?? input.path ?? "") : "";
+        if (/^\/(?:private\/)?tmp\//.test(rawPath)) {
+          s.tmpProbeFiles.add(rawPath);
+          if (s.tmpProbeFiles.size >= 4 && canNudge(s, "probe_churn_tip", 8)) {
+            markNudged(s, "probe_churn_tip");
+            onEvent?.("probe_churn_tip", { sessionID, count: s.tmpProbeFiles.size });
+            extraTips.push(
+              `[debug-guard] Premise check (${s.tmpProbeFiles.size} scratch scripts in /tmp without an independent audit): pause and list the 2 foundational assumptions every attempt shared (environment, config, contract, or measurement); verify one directly against raw primary evidence or send raw evidence to \`analyst\`/\`critic\`.`,
+            );
+          }
+        }
+      }
+
+      if (tool === "shell") {
+        s.seqEditFile = null;
+        s.seqEditCount = 0;
+      } else if ((tool === "edit" || tool === "patch" || tool === "multiedit") && isWorkspaceEditTarget(fixTarget)) {
+        if (s.seqEditFile === fixTarget) {
+          s.seqEditCount += 1;
+        } else {
+          s.seqEditFile = fixTarget;
+          s.seqEditCount = 1;
+        }
+        if (s.seqEditCount >= 6 && canNudge(s, "micro_edit_tip", 6)) {
+          markNudged(s, "micro_edit_tip");
+          onEvent?.("micro_edit_tip", {
+            sessionID,
+            file: path.basename(fixTarget),
+            count: s.seqEditCount,
+          });
+          extraTips.push(
+            `[debug-guard] Batch check (${s.seqEditCount} sequential edits to "${path.basename(fixTarget)}" without running a check): run a verification check before stacking more patches, or consolidate edits cleanly.`,
+          );
+        }
+      }
     }
 
     if (
