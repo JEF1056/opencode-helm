@@ -688,6 +688,11 @@ test("createSessionModeTracker enforces /plan and /debug locks and auto-unlocks 
   tracker.onUserPrompt("s2", "/debug sixth bug");
   tracker.onUserPrompt("s2", `Proceed with implementing the approved plan or fix.\n\n${"x".repeat(200)}`);
   assert.equal(tracker.getMode("s2"), null);
+
+  tracker.onUserPrompt("s3", "let's use a hybrid method /plan");
+  assert.equal(tracker.getMode("s3"), "plan");
+  tracker.onUserPrompt("s4", "what does /plan do?");
+  assert.equal(tracker.getMode("s4"), null);
 });
 
 test("evaluateShellPermission splits read-only vs mutating osascript and closes /debug shell bypasses", () => {
@@ -774,5 +779,12 @@ test("evaluateShellPermission splits read-only vs mutating osascript and closes 
       sessionMode: "debug",
     }).deny,
     false,
+  );
+  assert.equal(
+    evaluateShellPermission(
+      `ssh ml-2 'osascript -e "tell application \\"Google Chrome\\" to activate"'`,
+      { agent: "build" },
+    ).effect,
+    "ask",
   );
 });

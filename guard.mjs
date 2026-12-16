@@ -255,6 +255,7 @@ function evaluateHighRiskHostMutation(command, pipelines) {
     };
   }
 
+  let wrappedAsk = null;
   for (const pipe of pipelines) {
     for (const seg of pipe) {
       const { verb, tokens, text } = seg;
@@ -581,6 +582,7 @@ export function evaluateShellPermission(command, options = {}) {
   }
   if (currentPipeline.length) pipelines.push(currentPipeline);
 
+  let wrappedAsk = null;
   for (const pipe of pipelines) {
     for (const seg of pipe) {
       if (DIAGNOSTIC_VERBS.has(seg.verb) && hasStderrNullRedirect(seg.text)) {
@@ -633,6 +635,7 @@ export function evaluateShellPermission(command, options = {}) {
         if (inner) {
           const innerRes = evaluateShellPermission(inner, { ...options, _depth: _depth + 1 });
           if (innerRes.deny) return innerRes;
+          if (innerRes.ask && !wrappedAsk) wrappedAsk = innerRes;
         }
       }
     }
@@ -641,6 +644,9 @@ export function evaluateShellPermission(command, options = {}) {
   const highRisk = evaluateHighRiskHostMutation(command, pipelines);
   if (highRisk.ask) {
     return { effect: "ask", deny: false, ask: true, message: highRisk.message };
+  }
+  if (wrappedAsk) {
+    return wrappedAsk;
   }
 
   return { effect: "allow", deny: false, ask: false };
@@ -1203,14 +1209,14 @@ export function createSessionModeTracker({ planDir = DEFAULT_PLAN_DIR, maxSessio
     if (!trimmed) return getMode(sessionID);
 
     if (
-      /^\/debug(?:\s|$)/i.test(trimmed) ||
+      /^\/debug(?:\s|$)|\s\/debug$/i.test(trimmed) ||
       trimmed.startsWith("Load the root-cause-debug skill and investigate:")
     ) {
       setMode(sessionID, "debug");
       return "debug";
     }
     if (
-      /^\/plan(?:\s|$)/i.test(trimmed) ||
+      /^\/plan(?:\s|$)|\s\/plan$/i.test(trimmed) ||
       trimmed.startsWith("Load the plan-first skill and plan:")
     ) {
       setMode(sessionID, "plan");
