@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const DIAGNOSTIC_VERBS = new Set([
@@ -460,7 +462,7 @@ function extractWrappedCommand(verb, tokens) {
  * mutates state from a read-only agent, or performs a high-risk host mutation.
  */
 export function evaluateShellPermission(command, options = {}) {
-  const { agent, _depth = 0 } = options;
+  const { agent, sessionMode = null, _depth = 0 } = options;
   if (typeof command !== "string" || !command.trim()) {
     return { effect: "allow", deny: false, ask: false };
   }
@@ -510,14 +512,18 @@ export function evaluateShellPermission(command, options = {}) {
       }
     }
 
-    if (READ_ONLY_AGENTS.has(agent)) {
+    const isLockedMode = sessionMode === "plan" || sessionMode === "debug";
+    if (READ_ONLY_AGENTS.has(agent) || isLockedMode) {
       for (const seg of pipe) {
         if (isMutatingSegment(seg.verb, seg.tokens, seg.text)) {
           return {
             effect: "deny",
             deny: true,
             ask: false,
-            message: `Agent "${agent}" is read-only. Do not mutate files, processes, or system state during diagnosis; report the verified fix and verification command for the build agent.`,
+            message:
+              isLockedMode && !READ_ONLY_AGENTS.has(agent)
+                ? `[debug-guard] Session is in /${sessionMode} read-only mode. Do not run mutating shell commands (${seg.verb}); run /go or reply "proceed" to unlock.`
+                : `Agent "${agent}" is read-only. Do not mutate files, processes, or system state during diagnosis; report the verified fix and verification command for the build agent.`,
           };
         }
       }
@@ -841,4 +847,314 @@ export function appendNudgeToResult(result, note) {
 
   base.content = note;
   return base;
+}
+
+const DEFAULT_PLAN_DIR = path.join(os.homedir(), ".opencode", "plan");
+const LOCKED_WRITE_TOOLS = new Set(["edit", "write", "patch", "multiedit", "apply_patch"]);
+const SHORT_APPROVAL_RE = /^(?:go|proceed|fix it|implement|approved?|do it)(?:[\s.!?,:;]|$)/i;
+
+function countOccurrences(haystack, needle) {
+  if (!needle) return 0;
+  let count = 0;
+  let idx = 0;
+  while (true) {
+    const found = haystack.indexOf(needle, idx);
+    if (found === -1) return count;
+    count += 1;
+    idx = found + Math.max(1, needle.length);
+  }
+}
+
+function splitLinesWithEol(text) {
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "\r" && text[i + 1] === "\n") {
+      lines.push({ body: text.slice(start, i), eol: "\r\n", raw: text.slice(start, i + 2) });
+      i += 1;
+      start = i + 1;
+    } else if (text[i] === "\n") {
+      lines.push({ body: text.slice(start, i), eol: "\n", raw: text.slice(start, i + 1) });
+      start = i + 1;
+    }
+  }
+  if (start < text.length) {
+    lines.push({ body: text.slice(start), eol: "", raw: text.slice(start) });
+  }
+  return lines;
+}
+
+function reconstructFileSlice(fileLines, startIdx, count, includeLastEol) {
+  let out = "";
+  for (let k = 0; k < count; k += 1) {
+    const entry = fileLines[startIdx + k];
+    out += k < count - 1 || includeLastEol ? entry.raw : entry.body;
+  }
+  return out;
+}
+
+function defaultReadFile(filePath) {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Deterministically repair minor edit `oldString` mismatches (CRLF/LF, trailing whitespace,
+ * or uniform leading-indent shift) when and only when a unique match exists in the target file.
+ */
+export function healEditInput(input, readFileFn = defaultReadFile) {
+  if (!input || typeof input !== "object") return { healed: false };
+  const filePath = input.filePath ?? input.path;
+  const { oldString, newString } = input;
+  if (
+    typeof filePath !== "string" ||
+    typeof oldString !== "string" ||
+    typeof newString !== "string" ||
+    !oldString
+  ) {
+    return { healed: false };
+  }
+
+  const content = readFileFn(filePath);
+  if (typeof content !== "string" || content.includes(oldString)) {
+    return { healed: false };
+  }
+
+  const fileEol = content.includes("\r\n") ? "\r\n" : "\n";
+  const normalizeEol = (s) => s.replace(/\r\n/g, "\n").replace(/\n/g, fileEol);
+
+  // 1. Exact line-ending normalization (\r\n <-> \n).
+  const oldEolFixed = normalizeEol(oldString);
+  if (oldEolFixed !== oldString && countOccurrences(content, oldEolFixed) === 1) {
+    return {
+      healed: true,
+      oldString: oldEolFixed,
+      newString: normalizeEol(newString),
+      reason: "line-ending",
+    };
+  }
+
+  // Line-oriented matchers for trailing whitespace and uniform leading indentation.
+  const oldNorm = oldString.replace(/\r\n/g, "\n");
+  const hasTrailingEol = oldNorm.endsWith("\n");
+  const oldParts = oldNorm.split("\n");
+  const oldLines = hasTrailingEol ? oldParts.slice(0, -1) : oldParts;
+  if (oldLines.length === 0) return { healed: false };
+
+  const fileLines = splitLinesWithEol(content);
+  if (fileLines.length < oldLines.length) return { healed: false };
+
+  // 2. Per-line trailing whitespace normalization.
+  const trimMatches = [];
+  for (let i = 0; i <= fileLines.length - oldLines.length; i += 1) {
+    if (hasTrailingEol && fileLines[i + oldLines.length - 1].eol === "") continue;
+    let ok = true;
+    for (let k = 0; k < oldLines.length; k += 1) {
+      if (fileLines[i + k].body.trimEnd() !== oldLines[k].trimEnd()) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) trimMatches.push(i);
+  }
+  if (trimMatches.length === 1) {
+    const candidate = reconstructFileSlice(fileLines, trimMatches[0], oldLines.length, hasTrailingEol);
+    if (countOccurrences(content, candidate) === 1) {
+      return {
+        healed: true,
+        oldString: candidate,
+        newString: normalizeEol(newString),
+        reason: "trailing-whitespace",
+      };
+    }
+  }
+  if (trimMatches.length > 1) return { healed: false };
+
+  // 3. Uniform leading-indent shift (mirrors the exact shift onto newString).
+  const indentMatches = [];
+  for (let i = 0; i <= fileLines.length - oldLines.length; i += 1) {
+    if (hasTrailingEol && fileLines[i + oldLines.length - 1].eol === "") continue;
+    let addPrefix = null;
+    let removePrefix = null;
+    let ok = true;
+
+    for (let k = 0; k < oldLines.length; k += 1) {
+      const fBody = fileLines[i + k].body;
+      const oBody = oldLines[k];
+      const fBlank = fBody.trim() === "";
+      const oBlank = oBody.trim() === "";
+      if (fBlank && oBlank) continue;
+      if (fBlank !== oBlank) {
+        ok = false;
+        break;
+      }
+      const fIndent = fBody.match(/^[ \t]*/)[0];
+      const oIndent = oBody.match(/^[ \t]*/)[0];
+      if (fBody.slice(fIndent.length) !== oBody.slice(oIndent.length)) {
+        ok = false;
+        break;
+      }
+
+      let curAdd = "";
+      let curRemove = "";
+      if (fIndent.startsWith(oIndent)) {
+        curAdd = fIndent.slice(oIndent.length);
+      } else if (oIndent.startsWith(fIndent)) {
+        curRemove = oIndent.slice(fIndent.length);
+      } else {
+        ok = false;
+        break;
+      }
+
+      if (addPrefix === null) {
+        addPrefix = curAdd;
+        removePrefix = curRemove;
+      } else if (curAdd !== addPrefix || curRemove !== removePrefix) {
+        ok = false;
+        break;
+      }
+    }
+
+    if (ok && addPrefix !== null && (addPrefix !== "" || removePrefix !== "")) {
+      indentMatches.push({ index: i, addPrefix, removePrefix });
+    }
+  }
+
+  if (indentMatches.length !== 1) return { healed: false };
+  const match = indentMatches[0];
+  const candidate = reconstructFileSlice(fileLines, match.index, oldLines.length, hasTrailingEol);
+  if (countOccurrences(content, candidate) !== 1) return { healed: false };
+
+  // Shift newString by the exact same uniform delta.
+  const newNorm = newString.replace(/\r\n/g, "\n");
+  const newHasTrailingEol = newNorm.endsWith("\n");
+  const newParts = newNorm.split("\n");
+  const newLines = newHasTrailingEol ? newParts.slice(0, -1) : newParts;
+  const shiftedNewLines = [];
+  for (const line of newLines) {
+    if (line.trim() === "") {
+      shiftedNewLines.push(line);
+    } else if (match.addPrefix) {
+      shiftedNewLines.push(match.addPrefix + line);
+    } else if (match.removePrefix) {
+      if (!line.startsWith(match.removePrefix)) return { healed: false };
+      shiftedNewLines.push(line.slice(match.removePrefix.length));
+    } else {
+      shiftedNewLines.push(line);
+    }
+  }
+  const shiftedNew = shiftedNewLines.join(fileEol) + (newHasTrailingEol ? fileEol : "");
+  return {
+    healed: true,
+    oldString: candidate,
+    newString: shiftedNew,
+    reason: "indent-shift",
+  };
+}
+
+function expandHome(p) {
+  if (typeof p !== "string") return "";
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function isInsideDir(targetPath, baseDir) {
+  const expanded = expandHome(targetPath);
+  if (!expanded) return false;
+  const resolvedBase = path.resolve(expandHome(baseDir));
+  const resolvedTarget = path.resolve(expanded);
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/**
+ * Per-session read-only lock tracker for /plan and /debug modes.
+ */
+export function createSessionModeTracker({ planDir = DEFAULT_PLAN_DIR, maxSessions = 64 } = {}) {
+  const modes = new Map();
+
+  function setMode(sessionID, mode) {
+    if (!sessionID) return;
+    if (mode !== "plan" && mode !== "debug") {
+      modes.delete(sessionID);
+      return;
+    }
+    if (modes.has(sessionID)) modes.delete(sessionID);
+    modes.set(sessionID, mode);
+    if (modes.size > maxSessions) {
+      const oldest = modes.keys().next().value;
+      if (oldest !== undefined) modes.delete(oldest);
+    }
+  }
+
+  function getMode(sessionID) {
+    return sessionID ? modes.get(sessionID) ?? null : null;
+  }
+
+  function onUserPrompt(sessionID, text = "") {
+    if (!sessionID || typeof text !== "string") return null;
+    const trimmed = text.trim();
+    if (!trimmed) return getMode(sessionID);
+
+    if (
+      /^\/debug(?:\s|$)/i.test(trimmed) ||
+      trimmed.startsWith("Load the root-cause-debug skill and investigate:")
+    ) {
+      setMode(sessionID, "debug");
+      return "debug";
+    }
+    if (
+      /^\/plan(?:\s|$)/i.test(trimmed) ||
+      trimmed.startsWith("Load the plan-first skill and plan:")
+    ) {
+      setMode(sessionID, "plan");
+      return "plan";
+    }
+    if (
+      /^\/go(?:\s|$)/i.test(trimmed) ||
+      trimmed.startsWith("Proceed with implementing the approved plan or fix.")
+    ) {
+      setMode(sessionID, null);
+      return null;
+    }
+    if (trimmed.length <= 120 && SHORT_APPROVAL_RE.test(trimmed)) {
+      setMode(sessionID, null);
+      return null;
+    }
+    return getMode(sessionID);
+  }
+
+  function evaluateLockedTool(mode, tool, input) {
+    if (mode !== "plan" && mode !== "debug") return { deny: false };
+    if (!LOCKED_WRITE_TOOLS.has(tool)) return { deny: false };
+
+    if (mode === "debug") {
+      return {
+        deny: true,
+        message:
+          '[debug-guard] Session is in /debug read-only mode. Run /go or reply "fix it" to allow edits.',
+      };
+    }
+
+    const targetPath = input && typeof input === "object" ? input.filePath ?? input.path : "";
+    if (isInsideDir(targetPath, planDir)) {
+      return { deny: false };
+    }
+    return {
+      deny: true,
+      message:
+        '[debug-guard] Session is in /plan read-only mode (only ~/.opencode/plan/* writable). Run /go or reply "proceed" to execute.',
+    };
+  }
+
+  return {
+    setMode,
+    getMode,
+    onUserPrompt,
+    evaluateLockedTool,
+  };
 }

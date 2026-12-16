@@ -1,9 +1,11 @@
 import {
   PRUNED_OPENCODE_SKILLS,
   appendNudgeToResult,
+  createSessionModeTracker,
   createStuckTracker,
   evaluateShellPermission,
   evaluateWriteFootgun,
+  healEditInput,
 } from "./guard.mjs";
 
 function extractResultText(result) {
@@ -24,6 +26,7 @@ export default {
 
   async setup(ctx) {
     const tracker = createStuckTracker();
+    const modeTracker = createSessionModeTracker();
 
     if (typeof ctx.skill?.transform === "function") {
       await ctx.skill.transform((editor) => {
@@ -44,6 +47,7 @@ export default {
               : "";
         const res = evaluateShellPermission(command, {
           agent: event.agent,
+          sessionMode: event.sessionID ? modeTracker.getMode(event.sessionID) : null,
         });
         if (res.effect === "deny") {
           event.effect = "deny";
@@ -59,7 +63,10 @@ export default {
 
     await ctx.session.hook("prompt", (event) => {
       try {
-        if (event?.sessionID) tracker.onUserPrompt(event.sessionID);
+        if (event?.sessionID) {
+          tracker.onUserPrompt(event.sessionID);
+          modeTracker.onUserPrompt(event.sessionID, event.prompt?.text ?? "");
+        }
       } catch {
         // Fail open.
       }
@@ -68,15 +75,44 @@ export default {
     await ctx.session.hook("compaction", (event) => {
       try {
         if (event?.sessionID) tracker.recordCompaction(event.sessionID);
+        if (Array.isArray(event?.system)) {
+          event.system.push({
+            type: "text",
+            text: [
+              "Preserve in the compaction summary:",
+              "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
+              "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
+            ].join("\n"),
+          });
+        }
       } catch {
         // Fail open.
       }
     });
 
     await ctx.tool.hook("execute.before", (event) => {
+      if (!event) return;
+      const mode = event.sessionID ? modeTracker.getMode(event.sessionID) : null;
+      const lockCheck = modeTracker.evaluateLockedTool(mode, event.tool, event.input);
+      if (lockCheck.deny) {
+        throw new Error(lockCheck.message);
+      }
+
+      if (event.tool === "edit") {
+        try {
+          const healed = healEditInput(event.input);
+          if (healed.healed && event.input && typeof event.input === "object") {
+            event.input.oldString = healed.oldString;
+            event.input.newString = healed.newString;
+          }
+        } catch {
+          // Fail open on edit healing.
+        }
+      }
+
       let footgun;
       try {
-        footgun = event ? evaluateWriteFootgun(event.tool, event.input) : { deny: false };
+        footgun = evaluateWriteFootgun(event.tool, event.input);
       } catch {
         return;
       }

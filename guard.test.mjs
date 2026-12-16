@@ -1,12 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import plugin from "./index.mjs";
 import {
   PRUNED_OPENCODE_SKILLS,
   appendNudgeToResult,
+  createSessionModeTracker,
   createStuckTracker,
   evaluateShellPermission,
   evaluateWriteFootgun,
+  healEditInput,
 } from "./guard.mjs";
 
 test("evaluateShellPermission denies stderr suppression on diagnostic commands", () => {
@@ -477,7 +482,50 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
   );
 
   hooks["session.compaction"]({ sessionID: "smoke" });
-  hooks["session.compaction"]({ sessionID: "smoke" });
+  const compactEvent = { sessionID: "smoke", system: [] };
+  hooks["session.compaction"](compactEvent);
+  assert.equal(compactEvent.system.length, 1);
+  assert.match(compactEvent.system[0].text, /Exact active file paths/);
+  assert.match(compactEvent.system[0].text, /native read\/grep\/edit\/write/);
+
+  hooks["session.prompt"]({ sessionID: "smoke", prompt: { text: "/plan smoke lock" } });
+  assert.throws(
+    () =>
+      hooks["tool.execute.before"]({
+        sessionID: "smoke",
+        tool: "edit",
+        input: { filePath: "/tmp/workspace-file.js", oldString: "a", newString: "b" },
+      }),
+    /\/plan read-only mode/,
+  );
+  assert.doesNotThrow(() =>
+    hooks["tool.execute.before"]({
+      sessionID: "smoke",
+      tool: "write",
+      input: { filePath: path.join(os.homedir(), ".opencode", "plan", "smoke.md"), content: "# Plan\n" },
+    }),
+  );
+  hooks["session.prompt"]({ sessionID: "smoke", prompt: { text: "/go" } });
+
+  const tmpFile = path.join(os.tmpdir(), `debug-guard-heal-${process.pid}.js`);
+  fs.writeFileSync(tmpFile, "function demo() {\n    const x = 1;\n    return x;\n}\n", "utf8");
+  try {
+    const editEvent = {
+      sessionID: "smoke",
+      tool: "edit",
+      input: {
+        filePath: tmpFile,
+        oldString: "  const x = 1;\n  return x;",
+        newString: "  const x = 2;\n  return x;",
+      },
+    };
+    hooks["tool.execute.before"](editEvent);
+    assert.equal(editEvent.input.oldString, "    const x = 1;\n    return x;");
+    assert.equal(editEvent.input.newString, "    const x = 2;\n    return x;");
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+
   const afterEvent = {
     sessionID: "smoke",
     tool: "read",
@@ -487,4 +535,77 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
   };
   hooks["tool.execute.after"](afterEvent);
   assert.match(afterEvent.result.content, /auto-compacted 2x/);
+});
+
+test("healEditInput heals CRLF, trailing whitespace, and uniform indent shifts only when unique", () => {
+  const crlfFile = "alpha\r\nbeta\r\ngamma\r\n";
+  const crlfRes = healEditInput(
+    { filePath: "a.txt", oldString: "beta\ngamma", newString: "BETA\nGAMMA" },
+    () => crlfFile,
+  );
+  assert.equal(crlfRes.healed, true);
+  assert.equal(crlfRes.oldString, "beta\r\ngamma");
+  assert.equal(crlfRes.newString, "BETA\r\nGAMMA");
+
+  const trailFile = "  const a = 1;  \n  const b = 2;\n";
+  const trailRes = healEditInput(
+    { filePath: "a.js", oldString: "  const a = 1;\n  const b = 2;", newString: "  const a = 3;\n  const b = 2;" },
+    () => trailFile,
+  );
+  assert.equal(trailRes.healed, true);
+  assert.equal(trailRes.oldString, "  const a = 1;  \n  const b = 2;");
+
+  const indentFile = "function f() {\n    if (ok) {\n      return 1;\n    }\n}\n";
+  const indentRes = healEditInput(
+    {
+      filePath: "f.js",
+      oldString: "  if (ok) {\n    return 1;\n  }",
+      newString: "  if (ok) {\n    return 2;\n  }",
+    },
+    () => indentFile,
+  );
+  assert.equal(indentRes.healed, true);
+  assert.equal(indentRes.oldString, "    if (ok) {\n      return 1;\n    }");
+  assert.equal(indentRes.newString, "    if (ok) {\n      return 2;\n    }");
+
+  const ambiguousFile = "    foo();\n\n    foo();\n";
+  const ambRes = healEditInput(
+    { filePath: "dup.js", oldString: "  foo();", newString: "  bar();" },
+    () => ambiguousFile,
+  );
+  assert.equal(ambRes.healed, false);
+
+  const exactRes = healEditInput(
+    { filePath: "f.js", oldString: "    if (ok) {", newString: "    if (!ok) {" },
+    () => indentFile,
+  );
+  assert.equal(exactRes.healed, false);
+});
+
+test("createSessionModeTracker enforces /plan and /debug locks and auto-unlocks on approval", () => {
+  const planDir = "/tmp/test-opencode-plan";
+  const tracker = createSessionModeTracker({ planDir });
+
+  tracker.onUserPrompt("s1", "Load the plan-first skill and plan: add auth");
+  assert.equal(tracker.getMode("s1"), "plan");
+  assert.equal(tracker.evaluateLockedTool("plan", "write", { filePath: `${planDir}/auth.md` }).deny, false);
+  assert.equal(tracker.evaluateLockedTool("plan", "edit", { filePath: "/repo/src/auth.ts" }).deny, true);
+  assert.equal(evaluateShellPermission("git status", { agent: "build", sessionMode: "plan" }).deny, false);
+  assert.equal(evaluateShellPermission("rm -f foo.ts", { agent: "build", sessionMode: "plan" }).deny, true);
+
+  tracker.onUserPrompt("s1", "google something unrelated");
+  assert.equal(tracker.getMode("s1"), "plan");
+  tracker.onUserPrompt("s1", "proceed");
+  assert.equal(tracker.getMode("s1"), null);
+
+  tracker.onUserPrompt("s2", "/debug window focus flicker");
+  assert.equal(tracker.getMode("s2"), "debug");
+  assert.equal(tracker.evaluateLockedTool("debug", "write", { filePath: `${planDir}/auth.md` }).deny, true);
+  assert.equal(evaluateShellPermission("git commit -m test", { agent: "build", sessionMode: "debug" }).deny, true);
+
+  tracker.onUserPrompt("s2", "fix it please");
+  assert.equal(tracker.getMode("s2"), null);
+  tracker.onUserPrompt("s2", "/debug second bug");
+  tracker.onUserPrompt("s2", `Proceed with implementing the approved plan or fix.\n\n${"x".repeat(200)}`);
+  assert.equal(tracker.getMode("s2"), null);
 });
