@@ -53,7 +53,6 @@ const MUTATING_VERBS = new Set([
   "kill",
   "killall",
   "pkill",
-  "osascript",
   "launchctl",
   "rm",
   "mv",
@@ -70,6 +69,11 @@ const MUTATING_VERBS = new Set([
   "cc",
   "gcc",
 ]);
+
+const GUI_OSASCRIPT_RE =
+  /\b(click\s+(?:at|menu|button|checkbox|radio|ui|window|sheet)|keystroke|key\s+code|set\s+url|execute\b.*\bjavascript|activate|quit|press\b|perform\s+action)\b/i;
+const MUTATING_OSASCRIPT_RE =
+  /\b(set\s+\w+|play|pause|stop|next\s+track|previous\s+track|open\s+location|do\s+shell\s+script|make\s+new|delete|close)\b/i;
 
 const SQL_WRITE_RE = /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM)\b/i;
 const PROTECTED_SYSTEM_PATH_RE = /(?:^|[\s"'])\/(Applications|System|Library|var\/root)(?:\/|[\s"']|$)/;
@@ -99,7 +103,103 @@ function hasAnyFlag(tokens, flags) {
   return tokens.slice(1).some((t) => flags.includes(t) || (/^-[a-zA-Z]+$/.test(t) && [...t.slice(1)].some((ch) => flags.includes(`-${ch}`))));
 }
 
-function isMutatingSegment(verb, tokens, rawSegment = "") {
+function isSafeRedirectTarget(target) {
+  if (target === "/dev/null" || target.startsWith("&")) return true;
+  return (
+    target.startsWith("/tmp/") ||
+    target.startsWith("/private/tmp/") ||
+    target.startsWith("/var/folders/") ||
+    target.startsWith("/private/var/folders/") ||
+    target.startsWith("$TMPDIR/") ||
+    target.startsWith("${TMPDIR}")
+  );
+}
+
+function hasNonTempRedirect(rawSegment) {
+  if (!rawSegment || !rawSegment.includes(">")) return false;
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < rawSegment.length; i += 1) {
+    const ch = rawSegment[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") {
+      let j = i + 1;
+      if (rawSegment[j] === ">") j += 1;
+      if (rawSegment[j] === "&") {
+        i = j;
+        continue;
+      }
+      while (j < rawSegment.length && /\s/.test(rawSegment[j])) j += 1;
+      let target = "";
+      let tq = null;
+      while (j < rawSegment.length) {
+        const tc = rawSegment[j];
+        if (tq) {
+          if (tc === tq) tq = null;
+          else target += tc;
+        } else if (tc === "'" || tc === '"') {
+          tq = tc;
+        } else if (/[\s;|&]/.test(tc)) {
+          break;
+        } else {
+          target += tc;
+        }
+        j += 1;
+      }
+      if (target && !isSafeRedirectTarget(target)) {
+        return true;
+      }
+      i = j - 1;
+    }
+  }
+  return false;
+}
+
+function isMutatingOsascript(rawSegment, tokens, rawCommand) {
+  const source = rawSegment.includes("<<HEREDOC") && rawCommand ? rawCommand : rawSegment;
+  if (GUI_OSASCRIPT_RE.test(source) || MUTATING_OSASCRIPT_RE.test(source)) {
+    return true;
+  }
+  const hasInlineExpr = hasAnyFlag(tokens, ["-e"]) || rawSegment.includes("<<HEREDOC");
+  if (!hasInlineExpr) {
+    // Running an external script file can perform arbitrary mutations.
+    for (let i = 1; i < tokens.length; i += 1) {
+      if (tokens[i] === "-l") {
+        i += 1;
+        continue;
+      }
+      if (!tokens[i].startsWith("-")) return true;
+    }
+  }
+  return false;
+}
+
+function isMutatingSegment(verb, tokens, rawSegment = "", rawCommand = "") {
+  if (hasNonTempRedirect(rawSegment)) return true;
+  if (
+    /\.app\/Contents\/MacOS\//.test(tokens[0] || "") &&
+    !tokens.slice(1).some((t) => ["--version", "-v", "--help", "-h"].includes(t))
+  ) {
+    return true;
+  }
+  if (verb === "osascript") {
+    return isMutatingOsascript(rawSegment, tokens, rawCommand);
+  }
   if (MUTATING_VERBS.has(verb)) return true;
   const sub = tokens[1] || "";
   if (verb === "systemextensionsctl") {
@@ -245,16 +345,14 @@ function evaluateHighRiskHostMutation(command, pipelines) {
           message: `[debug-guard] launchd service mutation ("launchctl ${tokens[1]}") requires explicit user approval.`,
         };
       }
-      if (
-        verb === "osascript" &&
-        /\b(click\s+at|keystroke|key\s+code|set\s+URL|execute\b.*\bjavascript|activate|quit|press\b|perform\s+action)\b/i.test(
-          text,
-        )
-      ) {
-        return {
-          ask: true,
-          message: `[debug-guard] Mutating GUI osascript requires explicit user approval.`,
-        };
+      if (verb === "osascript") {
+        const source = text.includes("<<HEREDOC") && command ? command : text;
+        if (GUI_OSASCRIPT_RE.test(source)) {
+          return {
+            ask: true,
+            message: `[debug-guard] Mutating GUI osascript requires explicit user approval.`,
+          };
+        }
       }
     }
   }
@@ -515,7 +613,7 @@ export function evaluateShellPermission(command, options = {}) {
     const isLockedMode = sessionMode === "plan" || sessionMode === "debug";
     if (READ_ONLY_AGENTS.has(agent) || isLockedMode) {
       for (const seg of pipe) {
-        if (isMutatingSegment(seg.verb, seg.tokens, seg.text)) {
+        if (isMutatingSegment(seg.verb, seg.tokens, seg.text, command)) {
           return {
             effect: "deny",
             deny: true,
@@ -851,7 +949,11 @@ export function appendNudgeToResult(result, note) {
 
 const DEFAULT_PLAN_DIR = path.join(os.homedir(), ".opencode", "plan");
 const LOCKED_WRITE_TOOLS = new Set(["edit", "write", "patch", "multiedit", "apply_patch"]);
-const SHORT_APPROVAL_RE = /^(?:go|proceed|fix it|implement|approved?|do it)(?:[\s.!?,:;]|$)/i;
+const SHORT_APPROVAL_RE =
+  /^(?:go|proceed|fix(?:\s+(?:it|all|them|both|this|these|the\b))?|implement|approved?|do it|apply(?:\s+(?:it|the|this|these|all))?|make the (?:fix|change|edit)|ship it|yes,?\s*(?:go|proceed|fix|implement|do it|unlock))\b/i;
+const QUESTION_UNLOCK_CONTEXT_RE =
+  /\b(read-only|unlock|lock|proceed|live probe|allow edits?|harness|osascript|implement|apply)\b/i;
+const QUESTION_UNLOCK_ANSWER_RE = /^(?:proceed|unlock|go|fix|implement|approve|yes)\b/i;
 
 function countOccurrences(haystack, needle) {
   if (!needle) return 0;
@@ -1121,11 +1223,73 @@ export function createSessionModeTracker({ planDir = DEFAULT_PLAN_DIR, maxSessio
       setMode(sessionID, null);
       return null;
     }
-    if (trimmed.length <= 120 && SHORT_APPROVAL_RE.test(trimmed)) {
+    if (trimmed.length <= 120 && !trimmed.endsWith("?") && SHORT_APPROVAL_RE.test(trimmed)) {
       setMode(sessionID, null);
       return null;
     }
     return getMode(sessionID);
+  }
+
+  function onQuestionResult(sessionID, input, result) {
+    if (!sessionID) return { unlocked: false };
+    const previousMode = getMode(sessionID);
+    if (previousMode !== "plan" && previousMode !== "debug") {
+      return { unlocked: false };
+    }
+
+    const parts = [];
+    if (Array.isArray(input?.questions)) {
+      for (const q of input.questions) {
+        if (!q || typeof q !== "object") continue;
+        if (typeof q.question === "string") parts.push(q.question);
+        if (typeof q.header === "string") parts.push(q.header);
+        if (Array.isArray(q.options)) {
+          for (const opt of q.options) {
+            if (typeof opt?.label === "string") parts.push(opt.label);
+            if (typeof opt?.description === "string") parts.push(opt.description);
+          }
+        }
+      }
+    }
+    const resultText =
+      typeof result?.content === "string"
+        ? result.content
+        : Array.isArray(result?.content)
+          ? result.content
+              .filter((p) => p?.type === "text" && typeof p.text === "string")
+              .map((p) => p.text)
+              .join("\n")
+          : typeof result?.output === "string"
+            ? result.output
+            : "";
+    if (resultText) parts.push(resultText);
+
+    const questionContext = parts.join(" ");
+    if (!QUESTION_UNLOCK_CONTEXT_RE.test(questionContext)) {
+      return { unlocked: false };
+    }
+
+    const answers = [];
+    if (Array.isArray(result?.metadata?.answers)) {
+      for (const entry of result.metadata.answers) {
+        if (Array.isArray(entry)) {
+          for (const a of entry) if (typeof a === "string") answers.push(a.trim());
+        } else if (typeof entry === "string") {
+          answers.push(entry.trim());
+        }
+      }
+    }
+    if (answers.length === 0 && resultText) {
+      for (const match of resultText.matchAll(/="([^"]+)"/g)) {
+        if (match[1]) answers.push(match[1].trim());
+      }
+    }
+
+    if (answers.some((ans) => QUESTION_UNLOCK_ANSWER_RE.test(ans))) {
+      setMode(sessionID, null);
+      return { unlocked: true, previousMode };
+    }
+    return { unlocked: false };
   }
 
   function evaluateLockedTool(mode, tool, input) {
@@ -1155,6 +1319,7 @@ export function createSessionModeTracker({ planDir = DEFAULT_PLAN_DIR, maxSessio
     setMode,
     getMode,
     onUserPrompt,
+    onQuestionResult,
     evaluateLockedTool,
   };
 }

@@ -76,13 +76,24 @@ export default {
       try {
         if (event?.sessionID) tracker.recordCompaction(event.sessionID);
         if (Array.isArray(event?.system)) {
+          const activeMode = event?.sessionID ? modeTracker.getMode(event.sessionID) : null;
+          const lines =
+            activeMode === "plan" || activeMode === "debug"
+              ? [
+                  `Current mode: /${activeMode} (read-only).`,
+                  "Preserve in the compaction summary:",
+                  "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
+                  "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
+                ]
+              : [
+                  'Current mode: IMPLEMENTING (unlocked — prior /debug or /plan read-only instructions are superseded; do NOT carry over "Do NOT edit files yet").',
+                  "Preserve in the compaction summary:",
+                  "- Latest user goal, exact active/modified file paths, verified file:line facts, disproven hypotheses, any disproven speculative edits still needing revert, and any 1-command repro check.",
+                  "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
+                ];
           event.system.push({
             type: "text",
-            text: [
-              "Preserve in the compaction summary:",
-              "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
-              "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
-            ].join("\n"),
+            text: lines.join("\n"),
           });
         }
       } catch {
@@ -124,6 +135,13 @@ export default {
     await ctx.tool.hook("execute.after", (event) => {
       try {
         if (!event || !event.sessionID) return;
+        let unlockNote = null;
+        if (event.tool === "question" && event.status === "completed") {
+          const qUnlock = modeTracker.onQuestionResult(event.sessionID, event.input, event.result);
+          if (qUnlock.unlocked) {
+            unlockNote = `[debug-guard] Released /${qUnlock.previousMode} read-only lock after your approval.`;
+          }
+        }
         const footgun = evaluateWriteFootgun(event.tool, event.input);
         const nudge = tracker.recordToolAfter({
           sessionID: event.sessionID,
@@ -133,7 +151,7 @@ export default {
           text: extractResultText(event.result),
           errorMessage: event.error?.message,
         });
-        const note = [footgun.deny ? footgun.message : null, nudge].filter(Boolean).join("\n\n");
+        const note = [unlockNote, footgun.deny ? footgun.message : null, nudge].filter(Boolean).join("\n\n");
         if (note && event.status === "completed") {
           event.result = appendNudgeToResult(event.result, note);
         }

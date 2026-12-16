@@ -481,14 +481,10 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
     /eventSourceUserData/,
   );
 
-  hooks["session.compaction"]({ sessionID: "smoke" });
-  const compactEvent = { sessionID: "smoke", system: [] };
-  hooks["session.compaction"](compactEvent);
-  assert.equal(compactEvent.system.length, 1);
-  assert.match(compactEvent.system[0].text, /Exact active file paths/);
-  assert.match(compactEvent.system[0].text, /native read\/grep\/edit\/write/);
-
   hooks["session.prompt"]({ sessionID: "smoke", prompt: { text: "/plan smoke lock" } });
+  const compactPlanEvent = { sessionID: "smoke", system: [] };
+  hooks["session.compaction"](compactPlanEvent);
+  assert.match(compactPlanEvent.system[0].text, /Current mode: \/plan \(read-only\)/);
   assert.throws(
     () =>
       hooks["tool.execute.before"]({
@@ -506,6 +502,52 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
     }),
   );
   hooks["session.prompt"]({ sessionID: "smoke", prompt: { text: "/go" } });
+
+  const compactUnlockedEvent = { sessionID: "smoke", system: [] };
+  hooks["session.compaction"](compactUnlockedEvent);
+  assert.equal(compactUnlockedEvent.system.length, 1);
+  assert.match(compactUnlockedEvent.system[0].text, /Current mode: IMPLEMENTING/);
+  assert.match(compactUnlockedEvent.system[0].text, /Exact active\/modified file paths/i);
+  assert.match(compactUnlockedEvent.system[0].text, /native read\/grep\/edit\/write/);
+
+  const afterEvent = {
+    sessionID: "smoke",
+    tool: "read",
+    input: { filePath: "a.ts" },
+    status: "completed",
+    result: { content: "ok" },
+  };
+  hooks["tool.execute.after"](afterEvent);
+  assert.match(afterEvent.result.content, /auto-compacted 2x/);
+
+  hooks["session.prompt"]({ sessionID: "smoke", prompt: { text: "/debug probe check" } });
+  const qAfterEvent = {
+    sessionID: "smoke",
+    tool: "question",
+    input: {
+      questions: [
+        {
+          question: "The session is in read-only mode and needs osascript. Proceed?",
+          header: "Unlock osascript",
+          options: [{ label: "Proceed (Recommended)" }, { label: "Skip" }],
+        },
+      ],
+    },
+    status: "completed",
+    result: {
+      content: "User has answered your questions: Proceed (Recommended)",
+      metadata: { answers: [["Proceed (Recommended)"]] },
+    },
+  };
+  hooks["tool.execute.after"](qAfterEvent);
+  assert.match(qAfterEvent.result.content, /Released \/debug read-only lock/);
+  assert.doesNotThrow(() =>
+    hooks["tool.execute.before"]({
+      sessionID: "smoke",
+      tool: "edit",
+      input: { filePath: "/tmp/workspace-file.js", oldString: "a", newString: "b" },
+    }),
+  );
 
   const tmpFile = path.join(os.tmpdir(), `debug-guard-heal-${process.pid}.js`);
   fs.writeFileSync(tmpFile, "function demo() {\n    const x = 1;\n    return x;\n}\n", "utf8");
@@ -525,16 +567,6 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
   } finally {
     fs.rmSync(tmpFile, { force: true });
   }
-
-  const afterEvent = {
-    sessionID: "smoke",
-    tool: "read",
-    input: { filePath: "a.ts" },
-    status: "completed",
-    result: { content: "ok" },
-  };
-  hooks["tool.execute.after"](afterEvent);
-  assert.match(afterEvent.result.content, /auto-compacted 2x/);
 });
 
 test("healEditInput heals CRLF, trailing whitespace, and uniform indent shifts only when unique", () => {
@@ -606,6 +638,141 @@ test("createSessionModeTracker enforces /plan and /debug locks and auto-unlocks 
   tracker.onUserPrompt("s2", "fix it please");
   assert.equal(tracker.getMode("s2"), null);
   tracker.onUserPrompt("s2", "/debug second bug");
+  tracker.onUserPrompt("s2", "fix it?");
+  assert.equal(tracker.getMode("s2"), "debug");
+  tracker.onUserPrompt("s2", "fix all the bugs");
+  assert.equal(tracker.getMode("s2"), null);
+  tracker.onUserPrompt("s2", "/debug third bug");
+  tracker.onUserPrompt("s2", "apply the fix");
+  assert.equal(tracker.getMode("s2"), null);
+  tracker.onUserPrompt("s2", "/debug fourth bug");
+  tracker.onUserPrompt("s2", "ship it");
+  assert.equal(tracker.getMode("s2"), null);
+
+  tracker.onUserPrompt("s2", "/debug fifth bug");
+  assert.deepEqual(
+    tracker.onQuestionResult(
+      "s2",
+      {
+        questions: [
+          {
+            question: "The session is in read-only mode. Allow live probes?",
+            header: "Unlock",
+            options: [{ label: "Proceed (Recommended)" }, { label: "Report without live probes" }],
+          },
+        ],
+      },
+      { metadata: { answers: [["Report without live probes"]] } },
+    ),
+    { unlocked: false },
+  );
+  assert.equal(tracker.getMode("s2"), "debug");
+  assert.deepEqual(
+    tracker.onQuestionResult(
+      "s2",
+      {
+        questions: [
+          {
+            question: "The session is in read-only mode. Allow live probes?",
+            header: "Unlock",
+            options: [{ label: "Proceed (Recommended)" }, { label: "Report without live probes" }],
+          },
+        ],
+      },
+      { metadata: { answers: [["Proceed (Recommended)"]] } },
+    ),
+    { unlocked: true, previousMode: "debug" },
+  );
+  assert.equal(tracker.getMode("s2"), null);
+
+  tracker.onUserPrompt("s2", "/debug sixth bug");
   tracker.onUserPrompt("s2", `Proceed with implementing the approved plan or fix.\n\n${"x".repeat(200)}`);
   assert.equal(tracker.getMode("s2"), null);
+});
+
+test("evaluateShellPermission splits read-only vs mutating osascript and closes /debug shell bypasses", () => {
+  // Read-only osascript allowed in /debug; mutating osascript denied in /debug.
+  assert.equal(
+    evaluateShellPermission(`osascript -e 'tell application "Spotify" to return player state'`, {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    false,
+  );
+  assert.equal(
+    evaluateShellPermission(`osascript -e 'tell application "Spotify" to pause'`, {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    true,
+  );
+  assert.equal(
+    evaluateShellPermission(`osascript -e 'do shell script "touch /tmp/x"'`, {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    true,
+  );
+  assert.equal(
+    evaluateShellPermission("osascript /tmp/mutator.applescript", {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    true,
+  );
+
+  // Build mode asks on GUI menu clicks & heredoc GUI osascript.
+  assert.equal(
+    evaluateShellPermission(
+      `osascript -e 'tell application "System Events" to click menu item 1 of menu bar 1'`,
+      { agent: "build" },
+    ).effect,
+    "ask",
+  );
+  assert.equal(
+    evaluateShellPermission(
+      `osascript <<'EOF' 2>&1\ntell application "Google Chrome" to activate\nclick menu bar item "View" of menu bar 1\nEOF`,
+      { agent: "build" },
+    ).effect,
+    "ask",
+  );
+
+  // Direct .app/Contents/MacOS launches vs --version.
+  assert.equal(
+    evaluateShellPermission(`"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "https://youtube.com"`, {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    true,
+  );
+  assert.equal(
+    evaluateShellPermission(`"/Applications/ParsecResync.app/Contents/MacOS/ParsecResync" --version`, {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    false,
+  );
+
+  // Non-temp redirects denied in /debug; temp/null/quoted > allowed.
+  assert.equal(
+    evaluateShellPermission(`echo "[I] connect" >> /Users/Shared/.parsec/log.txt`, {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    true,
+  );
+  assert.equal(
+    evaluateShellPermission(`cat > /private/var/folders/2c/x/T/opencode/probe.swift <<'EOF'\nprint(1)\nEOF`, {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    false,
+  );
+  assert.equal(
+    evaluateShellPermission(`grep "a > b" Sources/AppMain.swift`, {
+      agent: "build",
+      sessionMode: "debug",
+    }).deny,
+    false,
+  );
 });
