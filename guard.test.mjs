@@ -16,6 +16,7 @@ import {
   evaluateShellPermission,
   evaluateWriteFootgun,
   healEditInput,
+  injectDirectivesIntoSubagentInput,
   isPlainFileInspectShell,
   resolveShellCheckinMs,
 } from "./guard.mjs";
@@ -1502,6 +1503,97 @@ test("plugin.setup wires experimental.idle background-shell check-in and synthet
     const telemetry = fs.readFileSync(eventsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(telemetry[0].event, "shell_checkin");
     assert.equal(telemetry[0].shellID, "sh_live");
+  } finally {
+    if (typeof teardown === "function") teardown();
+    if (prevEventsPath === undefined) delete process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
+    else process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH = prevEventsPath;
+    fs.rmSync(eventsPath, { force: true });
+  }
+});
+
+test("createStuckTracker extracts constraints beyond 240 chars and injectDirectivesIntoSubagentInput prepends idempotently", () => {
+  const tracker = createStuckTracker();
+  const longPrompt = [
+    "Resume and finish our standalone farm script on the live server with 100 runs and full logging of every single item, gold amount, material drop, and end-of-mission reward.",
+    "",
+    "Hard constraints:",
+    "- Do NOT read local src/server/*.ts files because they are stale compared to production.",
+    "- Never touch any local server instance; use ONLY the live server URL.",
+  ].join("\n");
+
+  tracker.onUserPrompt("c1", longPrompt);
+  const constraints = tracker.getPinnedConstraints("c1");
+  assert.deepEqual(constraints, [
+    "Do NOT read local src/server/*.ts files because they are stale compared to production.",
+    "Never touch any local server instance; use ONLY the live server URL.",
+  ]);
+
+  const res = injectDirectivesIntoSubagentInput(
+    { agent: "analyst", prompt: "Inspect capture.har for packet framing." },
+    tracker.getPinnedDirectives("c1"),
+    constraints,
+  );
+  assert.equal(res.injected, true);
+  assert.match(res.prompt, /^\[Inherited User Directives — MUST OBEY, NEVER VIOLATE\]/);
+  assert.match(res.prompt, /Do NOT read local src\/server\/\*\.ts/);
+  assert.match(res.prompt, /Never touch any local server instance/);
+  assert.match(res.prompt, /Inspect capture\.har for packet framing\.$/);
+
+  // Idempotent when already injected, and no-op when empty.
+  assert.equal(injectDirectivesIntoSubagentInput({ prompt: res.prompt }, tracker.getPinnedDirectives("c1"), constraints).injected, false);
+  assert.equal(injectDirectivesIntoSubagentInput({ prompt: "hello" }, [], []).injected, false);
+});
+
+test("plugin.setup injects parent directives into subagent prompts and survives compaction", async () => {
+  const prevEventsPath = process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
+  const eventsPath = path.join(os.tmpdir(), `debug-guard-subagent-inj-${process.pid}.jsonl`);
+  process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH = eventsPath;
+  fs.rmSync(eventsPath, { force: true });
+
+  const hooks = {};
+  let teardown;
+  try {
+    teardown = await plugin.setup({
+      permission: { async hook() {} },
+      session: {
+        async hook(name, cb) {
+          hooks[`session.${name}`] = cb;
+        },
+      },
+      tool: {
+        async hook(name, cb) {
+          hooks[`tool.${name}`] = cb;
+        },
+      },
+    });
+
+    hooks["session.prompt"]({
+      sessionID: "parent-1",
+      prompt: {
+        text: "Investigate timeout bug across a very long multi-paragraph explanation ".repeat(5) +
+          "\n- Never modify production databases or run local mocks.\n- Do NOT read secret/*.key files.",
+      },
+    });
+
+    const compactEvent = { sessionID: "parent-1", system: [] };
+    hooks["session.compaction"](compactEvent);
+    assert.match(compactEvent.system[0].text, /Never modify production databases/);
+    assert.match(compactEvent.system[0].text, /Do NOT read secret\/\*\.key files/);
+
+    const subCall = {
+      sessionID: "parent-1",
+      tool: "subagent",
+      input: { agent: "analyst", description: "Check logs", prompt: "Inspect /tmp/app.log" },
+    };
+    hooks["tool.execute.before"](subCall);
+    assert.match(subCall.input.prompt, /\[Inherited User Directives — MUST OBEY, NEVER VIOLATE\]/);
+    assert.match(subCall.input.prompt, /Do NOT read secret\/\*\.key files/);
+    assert.match(subCall.input.prompt, /Inspect \/tmp\/app\.log$/);
+
+    const telemetry = fs.readFileSync(eventsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(telemetry[0].event, "subagent_directives_injected");
+    assert.equal(telemetry[0].agent, "analyst");
+    assert.equal(telemetry[0].count >= 2, true);
   } finally {
     if (typeof teardown === "function") teardown();
     if (prevEventsPath === undefined) delete process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;

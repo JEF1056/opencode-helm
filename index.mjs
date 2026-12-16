@@ -11,6 +11,7 @@ import {
   evaluateShellPermission,
   evaluateWriteFootgun,
   healEditInput,
+  injectDirectivesIntoSubagentInput,
   resolveShellCheckinMs,
 } from "./guard.mjs";
 
@@ -151,6 +152,13 @@ export default {
         if (Array.isArray(event?.system)) {
           const activeMode = event?.sessionID ? modeTracker.getMode(event.sessionID) : null;
           const directives = event?.sessionID ? tracker.getPinnedDirectives(event.sessionID) : [];
+          const constraints = event?.sessionID ? tracker.getPinnedConstraints(event.sessionID) : [];
+          const pinnedAll = [];
+          for (const item of [...constraints, ...directives]) {
+            if (!pinnedAll.some((p) => p === item || p.includes(item) || item.includes(p))) {
+              pinnedAll.push(item);
+            }
+          }
           const sharedBullets = [
             "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
             "- Verified Facts vs Unverified Assumptions: separate facts directly proven by raw tool or test outputs from assumptions inherited from earlier summaries or helper scripts, and explicitly list any core user requirement still unmet or unverified.",
@@ -168,9 +176,9 @@ export default {
                   "- Latest user goal, active/modified file paths, and any disproven speculative edits still needing revert.",
                   ...sharedBullets,
                 ];
-          if (directives.length > 0) {
+          if (pinnedAll.length > 0) {
             lines.push("", "Pinned User Directives (MUST survive compaction verbatim):");
-            for (const dir of directives) lines.push(`- ${dir}`);
+            for (const dir of pinnedAll) lines.push(`- ${dir}`);
           }
           event.system.push({
             type: "text",
@@ -199,6 +207,29 @@ export default {
         : { deny: false };
       if (gateCheck.deny) {
         throw new Error(gateCheck.message);
+      }
+
+      if ((event.tool === "subagent" || event.tool === "task") && event.sessionID) {
+        try {
+          const injected = injectDirectivesIntoSubagentInput(
+            event.input,
+            tracker.getPinnedDirectives(event.sessionID),
+            tracker.getPinnedConstraints(event.sessionID),
+          );
+          if (injected.injected && event.input && typeof event.input === "object") {
+            event.input.prompt = injected.prompt;
+            logGuardEvent(
+              "subagent_directives_injected",
+              {
+                agent: event.input.agent ?? event.input.subagent_type ?? null,
+                count: injected.count,
+              },
+              event.sessionID,
+            );
+          }
+        } catch {
+          // Fail open.
+        }
       }
 
       if (event.tool === "edit") {
