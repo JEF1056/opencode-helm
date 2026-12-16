@@ -5,11 +5,13 @@ import {
   PRUNED_OPENCODE_SKILLS,
   appendNudgeToResult,
   createSessionModeTracker,
+  createShellWatchdog,
   createStuckTracker,
   enrichSubagentDescription,
   evaluateShellPermission,
   evaluateWriteFootgun,
   healEditInput,
+  resolveShellCheckinMs,
 } from "./guard.mjs";
 
 function logGuardEvent(event, detail = {}, sessionID = null) {
@@ -54,6 +56,26 @@ export default {
       },
     });
     const modeTracker = createSessionModeTracker();
+    const shellCheckinMs = resolveShellCheckinMs(ctx.options, process.env);
+    const shellWatchdog = createShellWatchdog({
+      checkinMs: shellCheckinMs,
+      onCheckin: async ({ sessionID, shellID, command, elapsedSec, text }) => {
+        logGuardEvent("shell_checkin", { shellID, elapsedSec, command }, sessionID);
+        if (typeof ctx.session?.synthetic === "function") {
+          try {
+            await ctx.session.synthetic({
+              sessionID,
+              text,
+              description: "Background shell check-in",
+              delivery: "steer",
+              resume: true,
+            });
+          } catch {
+            // Fail open if session ended or disappeared before check-in fired.
+          }
+        }
+      },
+    });
 
     if (typeof ctx.skill?.transform === "function") {
       await ctx.skill.transform((editor) => {
@@ -103,9 +125,20 @@ export default {
     await ctx.session.hook("prompt", (event) => {
       try {
         if (event?.sessionID) {
+          shellWatchdog.cancelSession(event.sessionID);
           const text = event.prompt?.text ?? "";
           tracker.onUserPrompt(event.sessionID, text);
           modeTracker.onUserPrompt(event.sessionID, text);
+        }
+      } catch {
+        // Fail open.
+      }
+    });
+
+    await ctx.session.hook("experimental.idle", (event) => {
+      try {
+        if (event?.sessionID) {
+          shellWatchdog.onIdle({ sessionID: event.sessionID, background: event.background });
         }
       } catch {
         // Fail open.
@@ -151,6 +184,11 @@ export default {
 
     await ctx.tool.hook("execute.before", (event) => {
       if (!event) return;
+      try {
+        if (event.sessionID) shellWatchdog.cancelSession(event.sessionID);
+      } catch {
+        // Fail open.
+      }
       const mode = event.sessionID ? modeTracker.getMode(event.sessionID) : null;
       const lockCheck = modeTracker.evaluateLockedTool(mode, event.tool, event.input);
       if (lockCheck.deny) {
@@ -206,13 +244,19 @@ export default {
           }
         }
         const footgun = evaluateWriteFootgun(event.tool, event.input);
+        const resultText = extractResultText(event.result);
+        shellWatchdog.recordToolAfter({
+          tool: event.tool,
+          status: event.status,
+          text: resultText,
+        });
         const nudge = tracker.recordToolAfter({
           sessionID: event.sessionID,
           agent: event.agent,
           tool: event.tool,
           input: event.input,
           status: event.status,
-          text: extractResultText(event.result),
+          text: resultText,
           errorMessage: event.error?.message,
         });
         const note = [unlockNote, footgun.deny ? footgun.message : null, nudge].filter(Boolean).join("\n\n");
@@ -223,5 +267,9 @@ export default {
         // Fail open.
       }
     });
+
+    return () => {
+      shellWatchdog.dispose();
+    };
   },
 };

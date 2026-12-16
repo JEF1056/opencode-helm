@@ -1676,3 +1676,133 @@ export function createSessionModeTracker({ planDir = DEFAULT_PLAN_DIR, maxSessio
     evaluateLockedTool,
   };
 }
+
+const DEFAULT_SHELL_CHECKIN_MS = 300_000;
+
+/**
+ * Resolve background-shell check-in interval in ms (`0` disables; defaults to 5 min).
+ */
+export function resolveShellCheckinMs(options = {}, env = process.env) {
+  const secOpt = options?.shellCheckinSeconds;
+  if (secOpt !== undefined && secOpt !== null && secOpt !== "") {
+    const n = Number(secOpt);
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 1000);
+  }
+  const minOpt = options?.shellCheckinMinutes;
+  if (minOpt !== undefined && minOpt !== null && minOpt !== "") {
+    const n = Number(minOpt);
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 60_000);
+  }
+  const envSec = env?.OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC;
+  if (typeof envSec === "string" && envSec.trim() !== "") {
+    const n = Number(envSec);
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 1000);
+  }
+  return DEFAULT_SHELL_CHECKIN_MS;
+}
+
+/**
+ * Schedule a one-shot non-destructive check-in when a session stays idle on a background shell.
+ */
+export function createShellWatchdog({
+  checkinMs = DEFAULT_SHELL_CHECKIN_MS,
+  onCheckin = null,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+} = {}) {
+  const pendingBySession = new Map();
+  const checkedShellIDs = new Set();
+  const shellOutPaths = new Map();
+
+  function rememberBounded(collection, key, val) {
+    if (collection instanceof Set) {
+      collection.add(key);
+      if (collection.size > 200) collection.delete(collection.values().next().value);
+    } else {
+      collection.set(key, val);
+      if (collection.size > 200) collection.delete(collection.keys().next().value);
+    }
+  }
+
+  function recordToolAfter({ tool, status, text } = {}) {
+    if (tool !== "shell" || status !== "completed" || typeof text !== "string" || !text) return;
+    const idMatch = text.match(/\(shell ID:\s*([^)\s]+)\)/);
+    if (!idMatch) return;
+    const outMatch = text.match(/Output is streaming to:\s*(\S+)/);
+    if (outMatch) {
+      rememberBounded(shellOutPaths, idMatch[1], outMatch[1]);
+    }
+  }
+
+  function cancelSession(sessionID) {
+    if (!sessionID) return;
+    const entry = pendingBySession.get(sessionID);
+    if (!entry) return;
+    clearTimer(entry.timer);
+    pendingBySession.delete(sessionID);
+  }
+
+  function cancelShell(shellID) {
+    if (!shellID) return;
+    for (const [sid, entry] of pendingBySession.entries()) {
+      if (entry.shellID === shellID) {
+        clearTimer(entry.timer);
+        pendingBySession.delete(sid);
+      }
+    }
+  }
+
+  function onIdle({ sessionID, background } = {}) {
+    if (!sessionID || checkinMs <= 0 || !Array.isArray(background)) {
+      cancelSession(sessionID);
+      return;
+    }
+    const ownedShells = background.filter(
+      (b) => b && b.kind === "shell" && b.sessionID === sessionID && b.shellID && !checkedShellIDs.has(b.shellID),
+    );
+    if (ownedShells.length === 0) {
+      cancelSession(sessionID);
+      return;
+    }
+    const target = ownedShells[0];
+    const existing = pendingBySession.get(sessionID);
+    if (existing && existing.shellID === target.shellID) return;
+
+    cancelSession(sessionID);
+    const timer = setTimer(() => {
+      pendingBySession.delete(sessionID);
+      rememberBounded(checkedShellIDs, target.shellID);
+      const elapsedSec = Math.max(1, Math.round(checkinMs / 1000));
+      const outPath = shellOutPaths.get(target.shellID) ?? null;
+      const shortCmd = String(target.command ?? "").trim().replace(/\s+/g, " ").slice(0, 120);
+      const durLabel = elapsedSec >= 60 && elapsedSec % 60 === 0 ? `${elapsedSec / 60}m` : `${elapsedSec}s`;
+      const outHint = outPath ? ` (${outPath})` : "";
+      const text =
+        `[debug-guard] Background shell ${target.shellID} has been running for ${durLabel} without exiting` +
+        (shortCmd ? ` (${shortCmd})` : "") +
+        `. Check the tail of its output${outHint} once right now: if it is hung, looping, or misconfigured (e.g. missing explicit limits/timeout), kill it and fix the command; if it is an intentional long run making steady progress, briefly report progress and keep waiting.`;
+      Promise.resolve(
+        onCheckin?.({ sessionID, shellID: target.shellID, command: shortCmd, outPath, elapsedSec, text }),
+      ).catch(() => {});
+    }, checkinMs);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    pendingBySession.set(sessionID, { shellID: target.shellID, command: target.command, timer });
+  }
+
+  function dispose() {
+    for (const entry of pendingBySession.values()) {
+      clearTimer(entry.timer);
+    }
+    pendingBySession.clear();
+    checkedShellIDs.clear();
+    shellOutPaths.clear();
+  }
+
+  return {
+    recordToolAfter,
+    onIdle,
+    cancelSession,
+    cancelShell,
+    dispose,
+  };
+}

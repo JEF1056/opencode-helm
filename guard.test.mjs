@@ -10,12 +10,14 @@ import {
   SUBAGENT_TOOL_GUIDANCE,
   appendNudgeToResult,
   createSessionModeTracker,
+  createShellWatchdog,
   createStuckTracker,
   enrichSubagentDescription,
   evaluateShellPermission,
   evaluateWriteFootgun,
   healEditInput,
   isPlainFileInspectShell,
+  resolveShellCheckinMs,
 } from "./guard.mjs";
 
 test("evaluateShellPermission denies stderr suppression on diagnostic commands", () => {
@@ -1348,4 +1350,162 @@ test("createStuckTracker emits micro_edit_tip at 6 sequential same-file edits an
     );
   }
   assert.equal(events.filter((e) => e.type === "micro_edit_tip").length, 1);
+});
+
+test("resolveShellCheckinMs defaults to 5 min and honors options/env overrides", () => {
+  assert.equal(resolveShellCheckinMs({}, {}), 300_000);
+  assert.equal(resolveShellCheckinMs({ shellCheckinSeconds: 90 }, {}), 90_000);
+  assert.equal(resolveShellCheckinMs({ shellCheckinMinutes: 2.5 }, {}), 150_000);
+  assert.equal(resolveShellCheckinMs({ shellCheckinSeconds: 0 }, { OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC: "10" }), 0);
+  assert.equal(resolveShellCheckinMs({}, { OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC: "45" }), 45_000);
+  assert.equal(resolveShellCheckinMs({ shellCheckinSeconds: -5 }, { OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC: "bad" }), 300_000);
+});
+
+test("createShellWatchdog schedules one-shot check-ins for owned background shells and cancels cleanly", () => {
+  let nextId = 1;
+  const scheduled = new Map();
+  const cleared = [];
+  const checkins = [];
+
+  const setTimer = (fn, ms) => {
+    const id = nextId++;
+    scheduled.set(id, {
+      fn: () => {
+        scheduled.delete(id);
+        return fn();
+      },
+      ms,
+    });
+    return { id, unref() {} };
+  };
+  const clearTimer = (handle) => {
+    if (!handle) return;
+    cleared.push(handle.id);
+    scheduled.delete(handle.id);
+  };
+
+  const watchdog = createShellWatchdog({
+    checkinMs: 300_000,
+    setTimer,
+    clearTimer,
+    onCheckin: (info) => checkins.push(info),
+  });
+
+  // Captures .out file path from backgrounded shell output.
+  watchdog.recordToolAfter({
+    tool: "shell",
+    status: "completed",
+    text: "Command moved to the background (shell ID: sh_123).\nPID: 999\nOutput is streaming to: /tmp/sh_123.out\nYou will be notified.",
+  });
+
+  // Ignores non-shell jobs and shells owned by child sessions.
+  watchdog.onIdle({
+    sessionID: "parent1",
+    background: [
+      { kind: "subagent", sessionID: "parent1", childSessionID: "c1", agent: "explore", description: "scan" },
+      { kind: "shell", sessionID: "c1", shellID: "sh_child", command: "sleep 10" },
+    ],
+  });
+  assert.equal(scheduled.size, 0);
+
+  // Schedules once for owned background shell; duplicate onIdle does not reschedule.
+  watchdog.onIdle({
+    sessionID: "parent1",
+    background: [{ kind: "shell", sessionID: "parent1", shellID: "sh_123", command: "node farm.mjs" }],
+  });
+  assert.equal(scheduled.size, 1);
+  watchdog.onIdle({
+    sessionID: "parent1",
+    background: [{ kind: "shell", sessionID: "parent1", shellID: "sh_123", command: "node farm.mjs" }],
+  });
+  assert.equal(scheduled.size, 1);
+
+  // Fire timer: delivers synthetic prompt mentioning shell ID and .out path, and marks shellID checked.
+  const firstHandle = [...scheduled.keys()][0];
+  scheduled.get(firstHandle).fn();
+  assert.equal(checkins.length, 1);
+  assert.match(checkins[0].text, /sh_123.*5m.*\/tmp\/sh_123\.out/);
+
+  // Re-entering onIdle for the same shellID never schedules a second check-in.
+  watchdog.onIdle({
+    sessionID: "parent1",
+    background: [{ kind: "shell", sessionID: "parent1", shellID: "sh_123", command: "node farm.mjs" }],
+  });
+  assert.equal(scheduled.size, 0);
+
+  // Cancel cleanly via cancelSession and cancelShell.
+  watchdog.onIdle({
+    sessionID: "parent1",
+    background: [{ kind: "shell", sessionID: "parent1", shellID: "sh_456", command: "npm test" }],
+  });
+  assert.equal(scheduled.size, 1);
+  watchdog.cancelSession("parent1");
+  assert.equal(scheduled.size, 0);
+
+  watchdog.onIdle({
+    sessionID: "parent1",
+    background: [{ kind: "shell", sessionID: "parent1", shellID: "sh_789", command: "cargo test" }],
+  });
+  assert.equal(scheduled.size, 1);
+  watchdog.cancelShell("sh_789");
+  assert.equal(scheduled.size, 0);
+  watchdog.dispose();
+});
+
+test("plugin.setup wires experimental.idle background-shell check-in and synthetic delivery", async () => {
+  const prevEventsPath = process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
+  const eventsPath = path.join(os.tmpdir(), `debug-guard-checkin-${process.pid}.jsonl`);
+  process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH = eventsPath;
+  fs.rmSync(eventsPath, { force: true });
+
+  const hooks = {};
+  const syntheticCalls = [];
+  let teardown;
+  try {
+    teardown = await plugin.setup({
+      options: { shellCheckinSeconds: 0.01 },
+      permission: { async hook() {} },
+      session: {
+        async hook(name, cb) {
+          hooks[`session.${name}`] = cb;
+        },
+        async synthetic(payload) {
+          syntheticCalls.push(payload);
+        },
+      },
+      tool: {
+        async hook(name, cb) {
+          hooks[`tool.${name}`] = cb;
+        },
+      },
+    });
+
+    hooks["tool.execute.after"]({
+      sessionID: "s-idle",
+      tool: "shell",
+      input: { command: "node farm.mjs" },
+      status: "completed",
+      result: { content: "Command moved to the background (shell ID: sh_live).\nOutput is streaming to: /tmp/sh_live.out" },
+    });
+    hooks["session.experimental.idle"]({
+      sessionID: "s-idle",
+      background: [{ kind: "shell", sessionID: "s-idle", shellID: "sh_live", command: "node farm.mjs" }],
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(syntheticCalls.length, 1);
+    assert.equal(syntheticCalls[0].sessionID, "s-idle");
+    assert.equal(syntheticCalls[0].delivery, "steer");
+    assert.equal(syntheticCalls[0].resume, true);
+    assert.match(syntheticCalls[0].text, /sh_live.*\/tmp\/sh_live\.out/);
+
+    const telemetry = fs.readFileSync(eventsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(telemetry[0].event, "shell_checkin");
+    assert.equal(telemetry[0].shellID, "sh_live");
+  } finally {
+    if (typeof teardown === "function") teardown();
+    if (prevEventsPath === undefined) delete process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
+    else process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH = prevEventsPath;
+    fs.rmSync(eventsPath, { force: true });
+  }
 });
