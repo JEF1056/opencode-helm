@@ -563,6 +563,11 @@ function isCriticCall(tool, input) {
 /**
  * Create a per-session sliding-window stuck, circuit-breaker, and compaction tracker.
  */
+const CHECK_FAILURE_RE =
+  /\b(FAIL|FAILED|FAILURE|AssertionError|Traceback|Segmentation fault|fatal error|command not found|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*)\b/i;
+const CHECK_PASS_CMD_RE =
+  /\b(test\.sh|build\.sh|pytest|vitest|jest|mocha|cargo\s+(?:test|build|check)|go\s+test|npm\s+(?:test|run\s+(?:test|build))|swift\s+(?:test|build)|node\s+--test)\b/i;
+
 export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) {
   const sessions = new Map();
 
@@ -653,29 +658,38 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
     const isError = status === "error";
     const trimmed = typeof text === "string" ? text.trim() : "";
     const isEmpty = !isError && trimmed.length === 0;
+    const isEmptyDiag = tool === "shell" && isEmpty && isDiagnosticShellCommand(input);
     const fixTarget = getFixTarget(tool, input);
     const isFix = fixTarget !== null;
     const errorSig = isError ? String(errorMessage ?? "").slice(0, 120) : "";
 
     if (isFix) {
-      if (s.awaitingCheckTarget !== fixTarget) {
-        s.fixCycles.set(fixTarget, (s.fixCycles.get(fixTarget) ?? 0) + 1);
-      }
       s.awaitingCheckTarget = fixTarget;
     } else {
-      s.awaitingCheckTarget = null;
+      const isCheckFailure = isError || (tool === "shell" && CHECK_FAILURE_RE.test(trimmed));
+      const isCheckPass = !isCheckFailure && tool === "shell" && CHECK_PASS_CMD_RE.test(String(input?.command ?? ""));
+      if (s.awaitingCheckTarget && isCheckFailure) {
+        s.fixCycles.set(s.awaitingCheckTarget, (s.fixCycles.get(s.awaitingCheckTarget) ?? 0) + 1);
+        s.awaitingCheckTarget = null;
+      } else if (s.awaitingCheckTarget && isCheckPass) {
+        s.fixCycles.delete(s.awaitingCheckTarget);
+        s.awaitingCheckTarget = null;
+      }
     }
 
-    s.history.push({ tool, sig, isError, isEmpty, isFix, errorSig, step: s.step });
+    s.history.push({ tool, sig, isError, isEmpty, isEmptyDiag, isFix, errorSig, step: s.step });
     if (s.history.length > windowSize) s.history.shift();
 
     // 1. 3-Strikes circuit breaker (highest priority)
     const maxTargetCycles = Math.max(0, ...s.fixCycles.values());
-    const errOrEmptyCount = s.history.filter((h) => h.isError || h.isEmpty).length;
+    const errOrEmptyCount = s.history.filter((h) => h.isError || h.isEmptyDiag).length;
     const threeStrikesReady =
       (maxTargetCycles >= 3 && !isFix) || (s.step >= 12 && errOrEmptyCount >= 4);
     if (threeStrikesReady && canNudge(s, "circuit_breaker", 6)) {
       markNudged(s, "circuit_breaker");
+      for (const [k, v] of s.fixCycles) {
+        if (v >= 3) s.fixCycles.delete(k);
+      }
       return withCompaction(
         "[debug-guard] 3-strikes circuit breaker: stop patching and do NOT rationalize residual symptoms. " +
           "List disproven hypotheses plus 2 competing hypotheses in a different subsystem/layer, " +
@@ -698,7 +712,8 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
     const recent4 = s.history.slice(-4);
     if (recent4.length === 4) {
       const [a, b, c, d] = recent4;
-      const alternating = a.sig === c.sig && b.sig === d.sig && a.sig !== b.sig;
+      const alternating =
+        !a.isFix && !b.isFix && a.sig === c.sig && b.sig === d.sig && a.sig !== b.sig;
       if (alternating && canNudge(s, "loop")) {
         markNudged(s, "loop");
         return withCompaction(
@@ -708,7 +723,7 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
       }
     }
     const sameBadCount = recent4.filter(
-      (h) => h.sig === sig && (h.isError || h.isEmpty),
+      (h) => h.sig === sig && (h.isError || h.isEmptyDiag),
     ).length;
     if (sameBadCount >= 2 && canNudge(s, "loop")) {
       markNudged(s, "loop");

@@ -321,6 +321,53 @@ test("createStuckTracker enforces per-target 3-strikes across prompts, ignores d
   assert.equal(afterReset, null);
 });
 
+test("createStuckTracker ignores iterative edits, binary reads, passing tests, and clears tripped breaker after firing once", () => {
+  const tracker = createStuckTracker();
+
+  // Iterative polish + image reads + quiet git commits + passing test runs should never false-trip.
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "s6", tool: "edit", input: { filePath: "docs/logo.svg" }, status: "completed", text: "ok" }),
+      null,
+    );
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "s6", tool: "read", input: { filePath: "/tmp/logo.svg.png" }, status: "completed", text: "" }),
+      null,
+    );
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "s6", tool: "shell", input: { command: "git commit -q -m polish" }, status: "completed", text: "" }),
+      null,
+    );
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "s6", tool: "shell", input: { command: "./test.sh" }, status: "completed", text: "190/190 checks passed" }),
+      null,
+    );
+  }
+
+  // Genuine 3-strikes loop trips once, then does not nag subsequent unrelated calls.
+  for (let i = 0; i < 2; i += 1) {
+    tracker.recordToolAfter({ sessionID: "s7", tool: "edit", input: { filePath: "Bug.swift" }, status: "completed", text: "ok" });
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "s7", tool: "shell", input: { command: "./test.sh" }, status: "completed", text: "FAIL: assertion" }),
+      null,
+    );
+  }
+  tracker.recordToolAfter({ sessionID: "s7", tool: "edit", input: { filePath: "Bug.swift" }, status: "completed", text: "ok" });
+  const tripped = tracker.recordToolAfter({ sessionID: "s7", tool: "shell", input: { command: "./test.sh" }, status: "completed", text: "FAIL: assertion" });
+  assert.match(tripped, /3-strikes circuit breaker/);
+
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "s7", tool: "read", input: { filePath: `/tmp/asset-${i}.png` }, status: "completed", text: "" }),
+      null,
+    );
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "s7", tool: "shell", input: { command: `git log -n ${i + 1} --oneline` }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+});
+
 test("createStuckTracker nudges once after 2+ auto-compactions", () => {
   const tracker = createStuckTracker();
   tracker.recordCompaction("sc");
