@@ -509,6 +509,8 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
   assert.match(compactUnlockedEvent.system[0].text, /Current mode: IMPLEMENTING/);
   assert.match(compactUnlockedEvent.system[0].text, /Exact active\/modified file paths/i);
   assert.match(compactUnlockedEvent.system[0].text, /native read\/grep\/edit\/write/);
+  assert.match(compactUnlockedEvent.system[0].text, /resumes the latest active task directly/);
+  assert.match(compactUnlockedEvent.system[0].text, /omit stale superseded instructions/);
 
   const afterEvent = {
     sessionID: "smoke",
@@ -519,6 +521,7 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
   };
   hooks["tool.execute.after"](afterEvent);
   assert.match(afterEvent.result.content, /auto-compacted 2x/);
+  assert.match(afterEvent.result.content, /persist critical findings via the memory tool/);
 
   hooks["session.prompt"]({ sessionID: "smoke", prompt: { text: "/debug probe check" } });
   const qAfterEvent = {

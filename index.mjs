@@ -84,12 +84,14 @@ export default {
                   "Preserve in the compaction summary:",
                   "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
                   "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
+                  "- Write the summary so the agent resumes the latest active task directly without re-asking already-settled goals; omit stale superseded instructions (e.g., if the user later forbade local code or unlocked /debug, drop the earlier directive).",
                 ]
               : [
                   'Current mode: IMPLEMENTING (unlocked — prior /debug or /plan read-only instructions are superseded; do NOT carry over "Do NOT edit files yet").',
                   "Preserve in the compaction summary:",
                   "- Latest user goal, exact active/modified file paths, verified file:line facts, disproven hypotheses, any disproven speculative edits still needing revert, and any 1-command repro check.",
                   "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
+                  "- Write the summary so the agent resumes the latest active task directly without re-asking already-settled goals; omit stale superseded instructions (e.g., if the user later forbade local code or unlocked /debug, drop the earlier directive).",
                 ];
           event.system.push({
             type: "text",

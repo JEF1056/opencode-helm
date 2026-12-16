@@ -802,8 +802,8 @@ export function createStuckTracker({ maxSessions = 100, windowSize = 12 } = {}) 
     if (s.pendingCompactionNudge && status === "completed") {
       s.pendingCompactionNudge = false;
       compactionNote =
-        `[debug-guard] Session has auto-compacted ${s.compactionCount}x — local 35B context degrades after 2+ compactions. ` +
-        "Summarize (goal, verified facts, disproven list, repro command) and continue in a fresh session.";
+        `[debug-guard] Session has auto-compacted ${s.compactionCount}x. ` +
+        "Re-anchor on the latest user goal and verified facts; persist critical findings via the memory tool if needed, and keep working unless genuinely blocked (only suggest a fresh session to the user when you next pause if context is drifting).";
     }
     const withCompaction = (msg) =>
       compactionNote ? (msg ? `${msg}\n\n${compactionNote}` : compactionNote) : msg;
