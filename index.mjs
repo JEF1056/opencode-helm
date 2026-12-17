@@ -37,6 +37,9 @@ const TIP_GATE_CHECKPOINT_EVENTS = new Set([
   "serial_turn_tip",
   "sleep_poll_tip",
   "noop_execute_wait_tip",
+  "session_failure_streak_tip",
+  "stale_bg_edit_tip",
+  "memory_churn_tip",
   "check_command_tip",
   "circuit_breaker_gate",
   "checkpoint_checkin",
@@ -240,6 +243,15 @@ export default {
           editor.update("subagent", (tool) => {
             if (tool && typeof tool.description === "string") {
               tool.description = enrichSubagentDescription(tool.description, { maxParallelSubagents });
+            }
+          });
+          editor.update("memory", (tool) => {
+            if (
+              tool &&
+              typeof tool.description === "string" &&
+              !tool.description.includes("Do NOT save transient in-flight test/job status")
+            ) {
+              tool.description = `${tool.description.trim()} Save only durable, verified facts (architecture, confirmed contracts, root causes, user preferences). Do NOT save transient in-flight test/job status (use progress for active work and progress({ action: "disproven" }) for ruled-out hypotheses).`;
             }
           });
         }

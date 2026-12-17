@@ -3328,3 +3328,142 @@ test("ast.parse non-exec exclusion, background shell completion tracking, and no
     fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });
+
+test("Gap 1-3: cross-file failure streak (6/10/12), progress(reached) fresh-pass guard, chained sleep>=60 deny, stale bg edit tip, and memory_churn_tip", async () => {
+  const events = [];
+  const t = createStuckTracker({
+    gateMode: "soft",
+    maxGates: 4,
+    onEvent: (type, detail) => events.push({ type, ...detail }),
+  });
+
+  // 1. /tmp probes never increment consecutiveFailedChecks
+  for (let i = 0; i < 6; i += 1) {
+    t.recordToolAfter({ sessionID: "cf-1", tool: "write", input: { filePath: `/tmp/p${i}.py` }, status: "completed", text: "ok" });
+    t.recordToolAfter({ sessionID: "cf-1", tool: "shell", input: { command: `python3 /tmp/p${i}.py` }, status: "completed", exitCode: 1, text: "FAIL" });
+  }
+  assert.equal(t.getSessionState("cf-1").consecutiveFailedChecks, 0);
+
+  // Rotating failed workspace edits across distinct probe files: 6 -> streak tip, 10 -> cleanRoomRequired, 12 -> soft-gate
+  for (let i = 0; i < 12; i += 1) {
+    const f = `/repo/probe_${i}.py`;
+    t.recordToolAfter({ sessionID: "cf-1", tool: "write", input: { filePath: f }, status: "completed", text: "ok" });
+    const note = t.recordToolAfter({
+      sessionID: "cf-1",
+      tool: "shell",
+      input: { command: `python3 ${f}` },
+      status: "completed",
+      exitCode: 1,
+      text: "FAIL",
+    });
+    if (i === 5) assert.match(note, /6 consecutive failed checks across edits/);
+    if (i === 9) assert.equal(t.getSessionState("cf-1").cleanRoomRequired, true);
+    if (i === 11) {
+      assert.match(note, /12 consecutive failed workspace checks across edits — gated "probe_11\.py"/);
+      assert.equal(t.evaluateGatedEdit("cf-1", "edit", { filePath: "/repo/probe_11.py" }).deny, true);
+    }
+  }
+
+  // 2. progress(reached) without a fresh passing check records milestone but does NOT clear gatedTargets or fixCycles
+  t.recordToolAfter({ sessionID: "cf-1", tool: "edit", input: { filePath: "/repo/other.py" }, status: "completed", text: "ok" });
+  t.recordToolAfter({ sessionID: "cf-1", tool: "shell", input: { command: "python3 /repo/other.py" }, status: "completed", exitCode: 1, text: "FAIL" });
+  t.recordProgress("cf-1", { action: "reached", milestone: "Partial checkpoint", evidence: "partial" });
+  assert.equal(t.evaluateGatedEdit("cf-1", "edit", { filePath: "/repo/probe_11.py" }).deny, true);
+  assert.equal(t.getSessionState("cf-1").consecutiveFailedChecks, 1);
+
+  // With a fresh passing check, progress(reached) resets gates and consecutiveFailedChecks
+  t.recordToolAfter({ sessionID: "cf-1", tool: "shell", input: { command: "pytest -q" }, status: "completed", exitCode: 0, text: "ok" });
+  assert.equal(t.getSessionState("cf-1").consecutiveFailedChecks, 0);
+  t.recordProgress("cf-1", { action: "reached", milestone: "Verified pass", evidence: "pytest passed" });
+  assert.equal(t.evaluateGatedEdit("cf-1", "edit", { filePath: "/repo/probe_11.py" }).deny, false);
+
+  // 3. Chained sleep >= 60 is denied; short/standalone allowed; cooldown sleep_poll_tip on 15-59s
+  assert.equal(evaluateShellPermission("sleep 120 && grep foo /tmp/log").deny, true);
+  assert.equal(evaluateShellPermission("sleep 60; tail -5 /tmp/log").deny, true);
+  assert.equal(evaluateShellPermission("sleep 5 && echo ok").deny, false);
+  assert.equal(evaluateShellPermission("sleep 60").deny, false);
+  assert.equal(evaluateShellPermission("sleep 45; tail -5 /tmp/log").deny, false);
+
+  const s1 = t.recordToolAfter({ sessionID: "sl-1", tool: "shell", input: { command: "sleep 45; tail -5 /tmp/log" }, status: "completed", text: "x" });
+  assert.match(s1, /avoid `sleep 45`/);
+  for (let k = 0; k < 4; k += 1) {
+    t.recordToolAfter({ sessionID: "sl-1", tool: "read", input: { filePath: `/repo/f${k}.py` }, status: "completed", text: "x" });
+  }
+  const s2 = t.recordToolAfter({ sessionID: "sl-1", tool: "shell", input: { command: "sleep 30; tail -5 /tmp/log" }, status: "completed", text: "x" });
+  assert.match(s2, /avoid `sleep 30`/);
+
+  // 4. Stale background-script edit tip fires once per active background shell
+  t.registerBackgroundShell("bg-edit", "sh_prog_1", ".venv/bin/python -u progression.py > /tmp/p.log 2>&1");
+  const stale1 = t.recordToolAfter({
+    sessionID: "bg-edit",
+    tool: "edit",
+    input: { filePath: "/repo/progression.py" },
+    status: "completed",
+    text: "ok",
+  });
+  assert.match(stale1, /background shell running it \(sh_prog_1\) is still active/);
+  const stale2 = t.recordToolAfter({
+    sessionID: "bg-edit",
+    tool: "edit",
+    input: { filePath: "/repo/progression.py" },
+    status: "completed",
+    text: "ok",
+  });
+  assert.equal(stale2, null);
+
+  // 5. memory_churn_tip fires once at memoryAddCount === 6 + index.mjs enriches memory tool idempotently
+  for (let m = 1; m <= 7; m += 1) {
+    const out = t.recordToolAfter({
+      sessionID: "mem-1",
+      tool: "memory",
+      input: { mode: "add", content: `fact ${m}` },
+      status: "completed",
+      text: "saved",
+    });
+    if (m === 6) assert.match(out, /reserve `memory\(\{ mode: "add" \}\)` for durable verified facts/);
+    else assert.equal(out, null);
+  }
+
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "debug-guard-memdesc-"));
+  const prevStateDir = process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
+  process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = tmpState;
+  try {
+    const { default: plugin } = await import(`./index.mjs?mem=${Date.now()}`);
+    const memTool = { id: "memory", description: "Store project knowledge." };
+    const subTool = { id: "subagent", description: "Spawn subagent." };
+    const teardown = await plugin.setup({
+      directory: tmpState,
+      options: { stateDir: tmpState },
+      session: { async hook() {}, async context() { return []; }, async synthetic() {} },
+      permission: { async hook() {} },
+      tool: {
+        async transform(fn) {
+          fn({
+            get: (id) => (id === "memory" ? memTool : id === "subagent" ? subTool : undefined),
+            add: () => {},
+            update: (id, updater) => {
+              if (id === "memory") updater(memTool);
+              if (id === "subagent") updater(subTool);
+            },
+          });
+          // Second pass checks idempotency
+          fn({
+            get: () => memTool,
+            add: () => {},
+            update: (id, updater) => {
+              if (id === "memory") updater(memTool);
+            },
+          });
+        },
+        async hook() {},
+      },
+    });
+    const matches = memTool.description.match(/Do NOT save transient in-flight test\/job status/g) ?? [];
+    assert.equal(matches.length, 1);
+    if (typeof teardown === "function") teardown();
+  } finally {
+    if (prevStateDir === undefined) delete process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
+    else process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = prevStateDir;
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});

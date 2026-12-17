@@ -79,4 +79,7 @@ test("presentation: cleanRoomRequired, activeCriticCount, and lastCriticVerdict 
   assert.equal(getPillTone(refuted), "danger")
   assert.equal(getPillLabel(refuted), "Critic REFUTED · a.ts")
   assert.match(summarizeStatus(refuted).explanation, /Next check: npm test/)
+
+  assert.equal(getPillTone(makeState({ consecutiveFailedChecks: 5 })), "success")
+  assert.equal(getPillTone(makeState({ consecutiveFailedChecks: 6 })), "warning")
 })

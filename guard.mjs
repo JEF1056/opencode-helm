@@ -792,6 +792,27 @@ export function evaluateShellPermission(command, options = {}) {
     }
   }
 
+  if (segments.length > 1) {
+    for (const pipe of pipelines) {
+      for (const seg of pipe) {
+        if (
+          seg.verb === "sleep" &&
+          seg.tokens[1] &&
+          /^\d+(?:\.\d+)?$/.test(seg.tokens[1]) &&
+          Number(seg.tokens[1]) >= 60
+        ) {
+          return {
+            effect: "deny",
+            deny: true,
+            ask: false,
+            message:
+              `[debug-guard] Denied chained \`sleep ${seg.tokens[1]}\` polling loop. End your turn with no tool calls to wait for a running background shell, or inspect logs directly without sleeping.`,
+          };
+        }
+      }
+    }
+  }
+
   const highRisk = evaluateHighRiskHostMutation(command, pipelines);
   if (highRisk.ask) {
     return { effect: "ask", deny: false, ask: true, message: highRisk.message };
@@ -1381,6 +1402,7 @@ export function createStuckTracker({
         return out;
       }),
       attemptsSinceProgress: s.attemptsSinceProgress,
+      consecutiveFailedChecks: s.consecutiveFailedChecks,
       totalAttempts: s.totalAttempts,
       lastCheck: s.lastCheck
         ? {
@@ -1456,6 +1478,7 @@ export function createStuckTracker({
     const reached = Array.isArray(l?.reached) ? l.reached : [];
     const disproven = Array.isArray(l?.disproven) ? l.disproven : [];
     const attemptsSinceProgress = Number.isFinite(l?.attemptsSinceProgress) ? l.attemptsSinceProgress : 0;
+    const consecutiveFailedChecks = Number.isFinite(l?.consecutiveFailedChecks) ? l.consecutiveFailedChecks : 0;
     const totalAttempts = Number.isFinite(l?.totalAttempts) ? l.totalAttempts : 0;
     const gatedTargets = new Set(Array.isArray(l?.gatedTargets) ? l.gatedTargets : []);
     const breakerTripsByTarget = new Map();
@@ -1491,6 +1514,8 @@ export function createStuckTracker({
       gatedTargets,
       gateCount,
       lastGateAt,
+      lastGateStep: 0,
+      lastCheckStep: 0,
       cleanRoomRequired,
       cleanRoomVerifiedSinceArm,
       lastCriticVerdict,
@@ -1533,6 +1558,7 @@ export function createStuckTracker({
       activeBackgroundShells: new Map(),
       processedShellIDs: new Set(),
       pendingBackgroundNudge: null,
+      memoryAddCount: 0,
       lastNudgeByType: Object.create(null),
       hasActivity: Boolean(l?.hasActivity),
       goal,
@@ -1542,6 +1568,7 @@ export function createStuckTracker({
       reached,
       disproven,
       attemptsSinceProgress,
+      consecutiveFailedChecks,
       totalAttempts,
       nextCheckpointAt:
         checkpointAttempts > 0
@@ -1595,6 +1622,7 @@ export function createStuckTracker({
       s.gateCount > 0 ||
       s.breakerTripsByTarget.size > 0 ||
       s.cleanRoomRequired ||
+      s.consecutiveFailedChecks > 0 ||
       Boolean(s.lastCriticVerdict) ||
       s.compactionCount > 0 ||
       s.evolution.length > 0,
@@ -1635,6 +1663,7 @@ export function createStuckTracker({
       reached: s.reached.map((r) => ({ ...r })),
       disproven: s.disproven.map((d) => ({ ...d })),
       attemptsSinceProgress: s.attemptsSinceProgress,
+      consecutiveFailedChecks: s.consecutiveFailedChecks,
       totalAttempts: s.totalAttempts,
       checkpointAttempts,
       alertAttempts,
@@ -1814,11 +1843,13 @@ export function createStuckTracker({
     s.breakerTripsByTarget.clear();
     s.gateCount = 0;
     s.lastGateAt = 0;
+    s.lastGateStep = 0;
     s.cleanRoomRequired = false;
     s.cleanRoomVerifiedSinceArm = false;
     s.lastCriticVerdict = null;
     s.lastCriticNextCheck = null;
     s.attemptsSinceProgress = 0;
+    s.consecutiveFailedChecks = 0;
     s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
     s.alertAttemptsFired = false;
     s.stopBudgetNudged = false;
@@ -1858,6 +1889,8 @@ export function createStuckTracker({
     delete s.lastNudgeByType.micro_edit_tip;
     delete s.lastNudgeByType.sqlite_wal_tip;
     delete s.lastNudgeByType.noop_execute_wait_tip;
+    delete s.lastNudgeByType.session_failure_streak_tip;
+    s.memoryAddCount = 0;
     s.stopBudgetNudged = false;
     s.pendingAttemptAfterEdit = false;
     s.currentTurnReadOnlyCount = 0;
@@ -1977,13 +2010,15 @@ export function createStuckTracker({
     };
     const hardStoppedBefore = isHardStopped(s);
     s.reached.push(entry);
-    s.fixCycles.clear();
-    s.gatedTargets.clear();
-    s.awaitingCheckTarget = null;
-    delete s.lastNudgeByType.circuit_breaker;
     const lastCheckTs = s.lastCheck?.ts ? Date.parse(s.lastCheck.ts) : NaN;
-    const hasFreshCheckPass = Boolean(s.lastCheck?.passed && Number.isFinite(lastCheckTs) && lastCheckTs > s.lastGateAt);
+    const hasFreshCheckPass = Boolean(
+      s.lastCheck?.passed &&
+        ((Number.isFinite(lastCheckTs) && lastCheckTs > s.lastGateAt) ||
+          (s.lastCheckStep > s.lastGateStep)),
+    );
     if (!hardStoppedBefore && hasFreshCheckPass) {
+      s.fixCycles.clear();
+      s.awaitingCheckTarget = null;
       resetEscalationState(s);
     }
     pushEvolution(s, "milestone", `Reached: ${milestone}`, evidence || undefined);
@@ -2367,6 +2402,7 @@ export function createStuckTracker({
       if (s.gatedTargets.size > 0) {
         s.breakerTripsByTarget.clear();
       }
+      s.consecutiveFailedChecks = 0;
       s.gatedTargets.clear();
       s.pendingCriticVerdictNudge = null;
       delete s.lastNudgeByType.circuit_breaker;
@@ -2430,6 +2466,7 @@ export function createStuckTracker({
 
     if (isCheckPass || isCheckFailure || (declaredCheck && matchesDeclaredCheck(cmd, declaredCheck))) {
       const passed = !isCheckFailure && isCheckPass;
+      if (passed) s.lastCheckStep = s.step;
       s.lastCheck = {
         command: maskPrivateTags(cmd.trim()).slice(0, 200),
         passed,
@@ -2448,8 +2485,9 @@ export function createStuckTracker({
       resetEscalationState(s);
       s.awaitingCheckTarget = null;
       mutated = true;
-    } else if (isCheckPass && !suppressed) {
+    } else if (isCheckPass || (numericExit === 0 && allowPassFromCmd)) {
       s.attemptsSinceProgress = 0;
+      s.consecutiveFailedChecks = 0;
       s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
       s.alertAttemptsFired = false;
       s.stopBudgetNudged = false;
@@ -2458,6 +2496,9 @@ export function createStuckTracker({
 
     if (target && isCheckFailure) {
       s.fixCycles.set(target, (s.fixCycles.get(target) ?? 0) + 1);
+      if (isWorkspaceEditTarget(target)) {
+        s.consecutiveFailedChecks += 1;
+      }
       if (s.awaitingCheckTarget === target) s.awaitingCheckTarget = null;
       mutated = true;
     } else if (target && isCheckPass) {
@@ -2467,6 +2508,55 @@ export function createStuckTracker({
     }
 
     return { isCheckRun, isCheckFailure, isCheckPass, suppressed, mutated };
+  }
+
+  function evaluateSessionFailureStreak(s, sessionID, target) {
+    const n = s.consecutiveFailedChecks;
+    if (n < 6) return { gated: false, mutated: false, message: null };
+    let mutated = false;
+    let message = null;
+    if (n >= 10 && !s.cleanRoomRequired) {
+      s.cleanRoomRequired = true;
+      s.cleanRoomVerifiedSinceArm = false;
+      mutated = true;
+      onEvent?.("clean_room_reset_armed", { sessionID, gateCount: s.gateCount, consecutiveFailedChecks: n });
+    }
+    if (n >= 12 && target && isWorkspaceEditTarget(target) && !s.gatedTargets.has(target)) {
+      s.gateCount += 1;
+      s.lastGateAt = nowFn();
+      s.lastGateStep = s.step;
+      s.gatedTargets.add(target);
+      s.consecutiveFailedChecks = 0;
+      mutated = true;
+      pushEvolution(s, "gate", `Gated ${path.basename(target)} (${n} consecutive failed checks across edits)`);
+      onEvent?.("circuit_breaker_gate", {
+        sessionID,
+        target: path.basename(target),
+        reason: "cross_file_streak",
+        consecutiveFailedChecks: n,
+        gateMode: normalizedGateMode,
+        gateCount: s.gateCount,
+      });
+      if (resolvedMaxGates > 0 && s.gateCount >= resolvedMaxGates) {
+        onEvent?.("max_gates_reached", { sessionID, gateCount: s.gateCount, maxGates: resolvedMaxGates });
+      }
+      const thirdGateNote = s.gateCount >= 3 ? `\n\n${buildCheckinNote(s, sessionID)}` : "";
+      message =
+        `[debug-guard] ${n} consecutive failed workspace checks across edits — gated "${path.basename(target)}" (Gate #${s.gateCount}). ` +
+        `Clean-Room Reset is armed: run a fresh \`critic\` (calling \`critic_verdict\`) or \`analyst\` on primary evidence and log \`progress({ action: "disproven", hypothesis, evidence, source })\` before editing again.${thirdGateNote}`;
+      return { gated: true, mutated, message };
+    }
+    if (canNudge(s, "session_failure_streak_tip", 5)) {
+      markNudged(s, "session_failure_streak_tip");
+      onEvent?.("session_failure_streak_tip", { sessionID, consecutiveFailedChecks: n });
+      const cleanRoomLine =
+        s.cleanRoomRequired && !s.cleanRoomVerifiedSinceArm
+          ? " Clean-Room Reset is armed: treat derived specs/summaries as unverified."
+          : "";
+      message =
+        `[debug-guard] ${n} consecutive failed checks across edits with no passing check — record ruled-out causes via \`progress({ action: "disproven", hypothesis, evidence, source })\` and consult fresh-context \`critic\` before writing another probe.${cleanRoomLine}`;
+    }
+    return { gated: false, mutated, message };
   }
 
   function evaluateFixCycleGates(s, sessionID) {
@@ -2483,6 +2573,7 @@ export function createStuckTracker({
             if (!s.gatedTargets.has(k)) {
               s.gateCount += 1;
               s.lastGateAt = nowFn();
+              s.lastGateStep = s.step;
               if (s.gateCount >= 3) hitThirdGate = true;
             }
             s.gatedTargets.add(k);
@@ -2531,6 +2622,7 @@ export function createStuckTracker({
       command: String(command ?? ""),
       target: s.awaitingCheckTarget ?? null,
       countAttempt: Boolean(s.pendingAttemptAfterEdit),
+      warnedStaleEdit: false,
     });
     s.pendingAttemptAfterEdit = false;
     s.awaitingCheckTarget = null;
@@ -2568,6 +2660,10 @@ export function createStuckTracker({
       const gateRes = evaluateFixCycleGates(s, sessionID);
       if (gateRes.mutated) stateMutated = true;
       s.pendingBackgroundNudge = gateRes.breakerMessage;
+    } else if (outcome.isCheckFailure) {
+      const streakRes = evaluateSessionFailureStreak(s, sessionID, entry.target);
+      if (streakRes.mutated) stateMutated = true;
+      if (streakRes.message) s.pendingBackgroundNudge = streakRes.message;
     }
     if (stateMutated) notifyStateChange(sessionID, s);
     return s.pendingBackgroundNudge;
@@ -2862,7 +2958,7 @@ export function createStuckTracker({
       }
     }
 
-    if (tool === "shell" && status === "completed" && !isError && !s.lastNudgeByType.sleep_poll_tip) {
+    if (tool === "shell" && status === "completed" && !isError && canNudge(s, "sleep_poll_tip", 3)) {
       let sleepSec = 0;
       for (const seg of splitShellSegments(cmd)) {
         if (!seg.text) continue;
@@ -2876,6 +2972,16 @@ export function createStuckTracker({
         onEvent?.("sleep_poll_tip", { sessionID, seconds: sleepSec });
         extraTips.push(
           `[debug-guard] Tip: avoid \`sleep ${sleepSec}\` shell polling loops — wait for the running command/background shell directly or bound runs with \`timeout <sec>\`.`,
+        );
+      }
+    }
+
+    if (tool === "memory" && status === "completed" && !isError && input?.mode === "add") {
+      s.memoryAddCount += 1;
+      if (s.memoryAddCount === 6) {
+        onEvent?.("memory_churn_tip", { sessionID, count: s.memoryAddCount });
+        extraTips.push(
+          "[debug-guard] Tip: reserve `memory({ mode: \"add\" })` for durable verified facts (architecture, confirmed contracts, root causes). Keep in-flight status in `progress` and ruled-out hypotheses in `progress({ action: \"disproven\" })`.",
         );
       }
     }
@@ -2904,6 +3010,7 @@ export function createStuckTracker({
       return parts.length ? parts.join("\n\n") : null;
     };
 
+    const priorAwaitingTarget = s.awaitingCheckTarget ?? null;
     const shellOutcome =
       tool === "shell" && !background
         ? applyShellCheckOutcome(s, {
@@ -2912,7 +3019,7 @@ export function createStuckTracker({
             numericExit,
             isError,
             countAttempt: s.pendingAttemptAfterEdit,
-            target: s.awaitingCheckTarget,
+            target: priorAwaitingTarget,
           })
         : { isCheckRun: false, isCheckFailure: false, isCheckPass: false, suppressed: false, mutated: false };
     const { isCheckRun, isCheckPass } = shellOutcome;
@@ -2953,6 +3060,22 @@ export function createStuckTracker({
       s.awaitingCheckTarget = fixTarget;
       s.pendingAttemptAfterEdit = true;
       pushEvolution(s, "edit", `Edited ${path.basename(fixTarget)}`);
+      if (isWorkspaceEditTarget(fixTarget)) {
+        for (const [bgId, bgInfo] of s.activeBackgroundShells.entries()) {
+          if (!bgInfo.warnedStaleEdit && runsEditedTarget(bgInfo.command, fixTarget)) {
+            bgInfo.warnedStaleEdit = true;
+            onEvent?.("stale_bg_edit_tip", {
+              sessionID,
+              shellID: bgId,
+              target: path.basename(fixTarget),
+            });
+            extraTips.push(
+              `[debug-guard] Note: you edited "${path.basename(fixTarget)}" while a background shell running it (${bgId}) is still active — edits on disk do not reload an already-running process; restart it to test the new code.`,
+            );
+            break;
+          }
+        }
+      }
       stateMutated = true;
     } else if (shellOutcome.mutated && s.pendingAttemptAfterEdit) {
       s.pendingAttemptAfterEdit = false;
@@ -3041,6 +3164,12 @@ export function createStuckTracker({
       const gateRes = evaluateFixCycleGates(s, sessionID);
       if (gateRes.mutated) stateMutated = true;
       return finalize(gateRes.breakerMessage);
+    }
+
+    if (shellOutcome.isCheckFailure) {
+      const streakRes = evaluateSessionFailureStreak(s, sessionID, priorAwaitingTarget);
+      if (streakRes.mutated) stateMutated = true;
+      if (streakRes.message) return finalize(streakRes.message);
     }
 
     // 2. Repeated errors (>=3 errors in last 5 calls)

@@ -60,7 +60,11 @@ export function getPillTone(state: SessionGuardState): ComposerPillTone {
   ) {
     return "danger"
   }
-  if (state.attemptsSinceProgress >= state.checkpointAttempts || state.lastCheck?.passed === false) {
+  if (
+    state.attemptsSinceProgress >= state.checkpointAttempts ||
+    state.lastCheck?.passed === false ||
+    (state.consecutiveFailedChecks ?? 0) >= 6
+  ) {
     return "warning"
   }
   return "success"

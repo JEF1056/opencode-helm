@@ -100,6 +100,7 @@ export interface SessionGuardState {
   reached: MilestoneRecord[]
   disproven: DisprovenRecord[]
   attemptsSinceProgress: number
+  consecutiveFailedChecks?: number
   totalAttempts: number
   checkpointAttempts: number
   alertAttempts: number
