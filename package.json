@@ -5,9 +5,25 @@
   "private": true,
   "main": "./index.mjs",
   "exports": {
-    ".": "./index.mjs"
+    ".": "./index.mjs",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "scripts": {
-    "test": "node --test ./guard.test.mjs"
+    "test": "node --test ./guard.test.mjs",
+    "test:ui": "tsx --conditions=browser --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.2.1",
+    "@types/node": "24.12.2",
+    "solid-js": "1.9.17",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3",
+    "vite": "7.3.7",
+    "vite-plugin-solid": "2.11.10"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.2.1"
   }
 }

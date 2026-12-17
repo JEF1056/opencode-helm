@@ -1,1 +1,4 @@
 events.jsonl
+directives/
+ledger/
+node_modules/
