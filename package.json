@@ -1,29 +1,24 @@
 {
-  "name": "opencode-debug-guard",
-  "version": "0.1.0",
+  "name": "opencode-helm",
+  "version": "0.2.0",
+  "description": "Session governance, live progress UI, stuck-loop guardrails, subagent directive sync, and Antigravity advisor for OpenCode v2.6+",
   "type": "module",
-  "private": true,
+  "license": "MIT",
   "main": "./index.mjs",
   "exports": {
     ".": "./index.mjs",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./plugin.toml"
   },
   "scripts": {
-    "test": "node --test ./guard.test.mjs",
-    "test:ui": "tsx --conditions=browser --test test/*.test.ts",
+    "test": "node --test ./guard.test.mjs ./advisor.test.mjs",
+    "test:ui": "tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "build": "vite build"
+    "build": "esbuild src/psychoscript.ts --bundle --format=cjs --platform=neutral --external:@opencode/plugin --external:@opencode/ui --outfile=dist/init.js"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.2.1",
     "@types/node": "24.12.2",
-    "solid-js": "1.9.17",
+    "esbuild": "^0.25.12",
     "tsx": "4.20.6",
-    "typescript": "5.9.3",
-    "vite": "7.3.7",
-    "vite-plugin-solid": "2.11.10"
-  },
-  "peerDependencies": {
-    "@opencode/plugin": ">=2.2.1"
+    "typescript": "5.9.3"
   }
 }

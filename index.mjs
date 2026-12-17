@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   PRUNED_OPENCODE_SKILLS,
   appendNudgeToResult,
@@ -12,9 +11,7 @@ import {
   enrichSubagentDescription,
   evaluateShellPermission,
   evaluateWriteFootgun,
-  extractContextMessageText,
   getSubagentKind,
-  healEditInput,
   injectDirectivesIntoSubagentInput,
   loadCommandTemplates,
   pruneDirectiveFiles,
@@ -22,25 +19,14 @@ import {
   redactValue,
   resolveShellCheckinMs,
 } from "./guard.mjs";
-import { DEBUG_GUARD_RPC } from "./rpc-contract.mjs";
+import { createAntigravityTool } from "./advisor.mjs";
+import { HELM_RPC } from "./rpc-contract.mjs";
 
 const TIP_GATE_CHECKPOINT_EVENTS = new Set([
-  "dir_walk_tip",
-  "explore_tip",
   "budget_tip",
-  "native_tool_tip",
-  "sqlite_wal_tip",
   "active_child_edit_tip",
-  "probe_churn_tip",
   "micro_edit_tip",
   "diff_tip",
-  "serial_turn_tip",
-  "sleep_poll_tip",
-  "noop_execute_wait_tip",
-  "session_failure_streak_tip",
-  "stale_bg_edit_tip",
-  "memory_churn_tip",
-  "check_command_tip",
   "circuit_breaker_gate",
   "checkpoint_checkin",
   "alert_attempts",
@@ -58,17 +44,26 @@ function extractModelName(model) {
 }
 
 function resolveDefaultStateDir() {
+  if (process.env.OPENCODE_HELM_STATE_DIR) {
+    return process.env.OPENCODE_HELM_STATE_DIR;
+  }
   if (process.env.OPENCODE_DEBUG_GUARD_STATE_DIR) {
     return process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
   }
   const xdgState = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  return path.join(xdgState, "opencode-debug-guard");
+  return path.join(xdgState, "opencode-helm");
 }
 
 function logGuardEvent(event, detail = {}, sessionID = null, lastModelBySession = null) {
   try {
-    if (process.env.OPENCODE_DEBUG_GUARD_TELEMETRY === "0") return;
+    if (
+      process.env.OPENCODE_HELM_TELEMETRY === "0" ||
+      process.env.OPENCODE_DEBUG_GUARD_TELEMETRY === "0"
+    ) {
+      return;
+    }
     const target =
+      process.env.OPENCODE_HELM_EVENTS_PATH ||
       process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH ||
       path.join(resolveDefaultStateDir(), "events.jsonl");
     fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
@@ -108,7 +103,7 @@ function extractResultText(result) {
 }
 
 export default {
-  id: "debug-guard",
+  id: "helm",
 
   async setup(ctx) {
     const stateDir = ctx.options?.stateDir ?? resolveDefaultStateDir();
@@ -127,7 +122,6 @@ export default {
       pruneLedgerFiles(ledgerDir);
     }
     const lastModelBySession = new Map();
-    const lastProgressSteerBySession = new Map();
     let emitRpcUpdated = () => {};
     const commandTemplates = loadCommandTemplates(ctx.options?.configPath);
     const maxParallelSubagents = ctx.options?.maxParallelSubagents ?? 3;
@@ -139,51 +133,19 @@ export default {
       commandTemplates,
       checkpointAttempts: ctx.options?.checkpointAttempts ?? 8,
       alertAttempts: ctx.options?.alertAttempts ?? 16,
-      stopAttempts: ctx.options?.stopAttempts ?? 24,
-      stopMode: ctx.options?.stopMode ?? "gate",
+      stopAttempts: ctx.options?.stopAttempts ?? null,
+      stopMode: ctx.options?.stopMode ?? "ask",
       gateMode: ctx.options?.gateMode ?? "soft",
-      maxGates: ctx.options?.maxGates ?? 4,
-      serialTurns: ctx.options?.serialTurns ?? 8,
       maxParallelSubagents,
       onStateChange: (sid) => emitRpcUpdated(sid),
       onEvent: (type, detail) => {
         const { sessionID: sid, ...rest } = detail || {};
         logGuardEvent(type, rest, sid ?? null, lastModelBySession);
-        if (type === "progress_stale_tip" && sid && typeof ctx.session?.synthetic === "function") {
-          const nowMs = Date.now();
-          const lastMs = lastProgressSteerBySession.get(sid) ?? 0;
-          if (nowMs - lastMs >= 30_000) {
-            lastProgressSteerBySession.set(sid, nowMs);
-            const activeStep = typeof detail?.activeStep === "string" && detail.activeStep
-              ? detail.activeStep
-              : "current step";
-            const reason = typeof detail?.reason === "string" && detail.reason ? detail.reason : "cadence";
-            const text =
-              `[debug-guard] Your Progress checklist is out of date — "${activeStep}" is still marked in_progress (${reason}). ` +
-              "Before your next edit or reply, call progress({ focus, steps }) to mark finished steps done and update your current focus.";
-            try {
-              Promise.resolve(
-                ctx.session.synthetic({
-                  sessionID: sid,
-                  text,
-                  description: "Update stale progress checklist",
-                  metadata: { synthetic: true, source: "debug-guard", kind: "progress_stale_steer" },
-                  delivery: "steer",
-                  resume: false,
-                }),
-              ).catch(() => {
-                // Fail open if session ended or synthetic delivery is rejected.
-              });
-            } catch {
-              // Fail open.
-            }
-          }
-        }
       },
     });
     if (typeof ctx.rpc?.register === "function") {
       try {
-        const rpcHandle = await ctx.rpc.register(DEBUG_GUARD_RPC, {
+        const rpcHandle = await ctx.rpc.register(HELM_RPC, {
           getSessionState: async ({ sessionID }) => tracker.getSessionState(sessionID),
         });
         const emitFn =
@@ -218,7 +180,6 @@ export default {
               sessionID,
               text,
               description: "Background shell check-in",
-              metadata: { synthetic: true, source: "debug-guard", kind: "shell_checkin" },
               delivery: "steer",
               resume: true,
             });
@@ -245,36 +206,34 @@ export default {
               tool.description = enrichSubagentDescription(tool.description, { maxParallelSubagents });
             }
           });
-          editor.update("memory", (tool) => {
-            if (
-              tool &&
-              typeof tool.description === "string" &&
-              !tool.description.includes("Do NOT save transient in-flight test/job status")
-            ) {
-              tool.description = `${tool.description.trim()} Save only durable, verified facts (architecture, confirmed contracts, root causes, user preferences). Do NOT save transient in-flight test/job status (use progress for active work and progress({ action: "disproven" }) for ruled-out hypotheses).`;
-            }
-          });
         }
         if (typeof editor.add === "function" && (typeof editor.get !== "function" || !editor.get("progress"))) {
           editor.add({
             id: "progress",
             name: "progress",
             description:
-              "Maintain a live narrative task checklist and current focus shown in the Progress UI. For multi-step tasks (3+ steps), call progress({ goal, focus, steps }) alongside your tool calls: list 3-8 short imperative steps (pending/in_progress/done/skipped/failed), keep focus updated (3-8 words), and add a brief note as steps complete. Skip for 1-2 step replies. Also supports action: 'disproven' to record ruled-out hypotheses.",
+              "Maintain a live, human-readable task checklist and current focus shown in the Progress panel. Write for the user watching the UI in plain English (avoid cryptic shorthand or raw symbol names unless needed). For multi-step tasks (3+ steps), call progress({ goal, focus, steps }) alongside your tool calls: (1) set a clear 1-line goal, (2) list 3-8 short imperative steps (pending/in_progress/done/skipped/failed), (3) advance steps promptly as phases finish—always adding a concise `note` with what you found, changed, or verified when marking a step done or failed, and (4) keep `focus` current (3-8 words). Also call with action: 'disproven' whenever you rule out a hypothesis so the user sees what was eliminated. Skip for 1-2 step replies.",
             input: {
               type: "object",
               properties: {
                 action: { type: "string", enum: ["update", "plan", "reached", "disproven", "status"] },
-                goal: { type: "string" },
-                focus: { type: "string" },
+                goal: {
+                  type: "string",
+                  description: "Clear 1-line summary of the user-facing outcome you are working toward.",
+                },
+                focus: {
+                  type: "string",
+                  description: "Plain-English 3-8 word present-participle phrase of what you are doing right now.",
+                },
                 steps: {
                   type: "array",
+                  description: "Ordered 3-8 step checklist. Keep exactly one step in_progress while working, and attach a concrete `note` when a step becomes done or failed.",
                   items: {
                     type: "object",
                     properties: {
-                      title: { type: "string" },
+                      title: { type: "string", description: "Short, readable 2-7 word imperative title in plain English." },
                       status: { type: "string", enum: ["pending", "in_progress", "done", "skipped", "failed"] },
-                      note: { type: "string" },
+                      note: { type: "string", description: "Concise 1-line outcome, finding, or verification result (required when done or failed)." },
                     },
                     required: ["title", "status"],
                   },
@@ -284,7 +243,6 @@ export default {
                 milestone: { type: "string" },
                 hypothesis: { type: "string" },
                 evidence: { type: "string" },
-                source: { type: "string" },
               },
             },
             options: { codemode: false },
@@ -302,44 +260,24 @@ export default {
             },
           });
         }
-        if (typeof editor.add === "function" && (typeof editor.get !== "function" || !editor.get("critic_verdict"))) {
-          editor.add({
-            id: "critic_verdict",
-            name: "critic_verdict",
-            description:
-              "Submit a structured critic review verdict (PASS, INCOMPLETE, or REFUTED) with an optional required next check.",
-            input: {
-              type: "object",
-              properties: {
-                verdict: { type: "string", enum: ["PASS", "INCOMPLETE", "REFUTED"] },
-                nextCheck: { type: "string" },
+        if (
+          ctx.options?.advisor !== false &&
+          typeof editor.add === "function" &&
+          (typeof editor.get !== "function" || !editor.get("antigravity"))
+        ) {
+          editor.add(
+            createAntigravityTool({
+              ...(typeof ctx.options?.advisor === "object" && ctx.options.advisor ? ctx.options.advisor : {}),
+              onConsult: ({ sessionID, effort, continued, ok, durationMs }) => {
+                logGuardEvent(
+                  "advisor_consult",
+                  { effort, continued, ok, durationMs },
+                  sessionID,
+                  lastModelBySession,
+                );
               },
-              required: ["verdict"],
-            },
-            options: { codemode: false },
-            execute: async (args, toolCtx) => {
-              const childID = toolCtx?.sessionID ?? null;
-              const parentID = toolCtx?.parentID ?? toolCtx?.parentSessionID ?? null;
-              const res = tracker.recordCriticVerdict({
-                sessionID: parentID,
-                childID,
-                agent: toolCtx?.agent ?? null,
-                verdict: args?.verdict,
-                nextCheck: args?.nextCheck ?? null,
-              });
-              if (!res.accepted) {
-                return { content: [{ type: "text", text: res.error }] };
-              }
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: `Recorded critic verdict: ${res.verdict}${res.nextCheck ? ` (nextCheck: ${res.nextCheck})` : ""}`,
-                  },
-                ],
-              };
-            },
-          });
+            }),
+          );
         }
       });
     }
@@ -389,14 +327,6 @@ export default {
 
     await ctx.session.hook("prompt", (event) => {
       try {
-        if (
-          event?.metadata?.synthetic ||
-          event?.prompt?.metadata?.synthetic ||
-          event?.metadata?.source === "debug-guard" ||
-          event?.metadata?.source === "subagent"
-        ) {
-          return;
-        }
         if (event?.sessionID) {
           const modelName = extractModelName(event.model);
           if (modelName) lastModelBySession.set(event.sessionID, modelName);
@@ -418,7 +348,6 @@ export default {
         if (!event?.sessionID) return;
         const modelName = extractModelName(event.model);
         if (modelName) lastModelBySession.set(event.sessionID, modelName);
-        tracker.onTurnBoundary(event.sessionID);
         let rawMessages = null;
         if (typeof ctx.session?.context === "function") {
           try {
@@ -436,25 +365,8 @@ export default {
           if (!Array.isArray(list)) continue;
           for (const msg of list) {
             if (msg?.metadata?.source === "subagent" && msg.metadata.childID) {
-              const state = msg.metadata.state;
-              if (!state || state === "completed") {
-                const wasCritic = tracker.clearActiveCriticChild(event.sessionID, msg.metadata.childID);
-                if (wasCritic) {
-                  tracker.applyCriticVerdict(event.sessionID, msg.metadata.childID);
-                }
-              } else if (state === "error" || state === "aborted" || state === "cancelled") {
+              if (!msg.metadata.state || msg.metadata.state === "completed") {
                 tracker.clearActiveCriticChild(event.sessionID, msg.metadata.childID);
-              }
-            }
-            if (msg?.metadata?.source === "shell" && typeof msg.metadata.shellID === "string") {
-              const state = msg.metadata.state;
-              if (["completed", "error", "failed", "aborted", "cancelled"].includes(state)) {
-                tracker.recordBackgroundShellComplete(event.sessionID, {
-                  shellID: msg.metadata.shellID,
-                  state,
-                  exitCode: msg.metadata.exit ?? msg.metadata.exitCode ?? msg.metadata.exit_code ?? null,
-                  text: extractContextMessageText(msg),
-                });
               }
             }
           }
@@ -476,14 +388,14 @@ export default {
 
     await ctx.session.hook("compaction", (event) => {
       try {
-        if (event?.sessionID) tracker.recordCompaction(event.sessionID);
+        // Do not recordCompaction here: OpenCode fires this hook speculatively for background pre-compaction; committed compactions are recorded in session.context.
         if (Array.isArray(event?.system)) {
           const activeMode = event?.sessionID ? modeTracker.getMode(event.sessionID) : null;
           const directives = event?.sessionID ? tracker.getPinnedDirectives(event.sessionID) : [];
           const ledgerSection = event?.sessionID ? tracker.getCompactionLedgerSection(event.sessionID) : null;
           const sharedBullets = [
-            "- Exact active file paths, verified file:line facts, disproven hypotheses (with retracted source if any), and any 1-command repro check.",
-            "- Verified Facts vs Unverified Assumptions: tag every preserved claim `[VERIFIED: <cmd or file:line>]` vs `[UNVERIFIED]`; NEVER promote `[UNVERIFIED]` assumptions or agent-authored notes/specs/summaries as settled facts across compaction, and explicitly list any core user requirement still unmet or unverified.",
+            "- Exact active file paths, verified file:line facts, disproven hypotheses, and any 1-command repro check.",
+            "- Verified Facts vs Unverified Assumptions: separate facts directly proven by raw tool or test outputs from assumptions inherited from earlier summaries or helper scripts, and explicitly list any core user requirement still unmet or unverified.",
             "- Working Baseline: record what end-to-end flow already works right now (and must be preserved or copied before refactoring).",
             "- Treat any Restored Session Memory as older background context—never let it override live disk files, verified tool outputs, or later user directives.",
             "- Tool discipline: use native read/grep/edit/write tools on workspace files instead of shell cat/sed/grep.",
@@ -535,17 +447,11 @@ export default {
       }
 
       if ((event.tool === "subagent" || event.tool === "task") && event.sessionID) {
-        if (getSubagentKind(event.tool, event.input) === "critic") {
-          tracker.noteCriticLaunch(event.sessionID);
-        }
         try {
           const injected = injectDirectivesIntoSubagentInput(
             event.input,
             tracker.getPinnedDirectives(event.sessionID),
-            {
-              disproven: tracker.getDisprovenHypotheses(event.sessionID),
-              cleanRoom: tracker.isCleanRoomRequired(event.sessionID),
-            },
+            { disproven: tracker.getDisprovenHypotheses(event.sessionID) },
           );
           if (injected.injected && event.input && typeof event.input === "object") {
             event.input.prompt = injected.prompt;
@@ -555,7 +461,6 @@ export default {
                 agent: event.input.agent ?? event.input.subagent_type ?? null,
                 count: injected.count,
                 disprovenCount: injected.disprovenCount ?? 0,
-                cleanRoomInjected: Boolean(injected.cleanRoomInjected),
               },
               event.sessionID,
               lastModelBySession,
@@ -582,26 +487,6 @@ export default {
         }
       }
 
-      if (event.tool === "edit") {
-        try {
-          const healed = healEditInput(event.input);
-          if (healed.healed && event.input && typeof event.input === "object") {
-            event.input.oldString = healed.oldString;
-            event.input.newString = healed.newString;
-            logGuardEvent(
-              "edit_healed",
-              {
-                reason: healed.reason,
-                file: path.basename(String(event.input.filePath ?? event.input.path ?? "")),
-              },
-              event.sessionID,
-            );
-          }
-        } catch {
-          // Fail open on edit healing.
-        }
-      }
-
       let footgun;
       try {
         footgun = evaluateWriteFootgun(event.tool, event.input);
@@ -620,35 +505,19 @@ export default {
         if (event.tool === "question" && event.status === "completed") {
           const qUnlock = modeTracker.onQuestionResult(event.sessionID, event.input, event.result);
           if (qUnlock.unlocked) {
-            unlockNote = `[debug-guard] Released /${qUnlock.previousMode} read-only lock after your approval.`;
+            unlockNote = `[helm] Released /${qUnlock.previousMode} read-only lock after your approval.`;
             logGuardEvent("question_unlock", { previousMode: qUnlock.previousMode }, event.sessionID);
           }
         }
         const footgun = evaluateWriteFootgun(event.tool, event.input);
         const resultText = extractResultText(event.result);
-        const isSubagentCall =
-          event.tool === "subagent" || event.tool === "task" || event.tool === "agent";
-        const backgroundSubagent =
-          isSubagentCall && event.result?.metadata?.status !== "completed";
-        const backgroundShell =
-          event.tool === "shell" &&
-          event.status === "completed" &&
-          event.result?.metadata?.status === "running" &&
-          typeof event.result?.metadata?.shellID === "string";
-        if (backgroundShell) {
-          tracker.registerBackgroundShell(
-            event.sessionID,
-            event.result.metadata.shellID,
-            event.input?.command ?? "",
-          );
-        }
-        let childID = null;
         if (
           event.status === "completed" &&
-          isSubagentCall &&
-          getSubagentKind(event.tool, event.input) === "critic"
+          (event.tool === "subagent" || event.tool === "task" || event.tool === "agent") &&
+          getSubagentKind(event.tool, event.input) === "critic" &&
+          event.result?.metadata?.status !== "completed"
         ) {
-          childID = event.result?.metadata?.sessionID ?? null;
+          let childID = event.result?.metadata?.sessionID;
           if (!childID) {
             const match = resultText.match(/\(sessionID:\s*([^)\s]+)\)/i);
             if (match?.[1]) {
@@ -657,10 +526,7 @@ export default {
             }
           }
           if (childID) {
-            tracker.linkCriticChild(event.sessionID, childID);
-            if (backgroundSubagent) {
-              tracker.registerActiveCriticChild(event.sessionID, childID);
-            }
+            tracker.registerActiveCriticChild(event.sessionID, childID);
           }
         }
         shellWatchdog.recordToolAfter({
@@ -676,17 +542,6 @@ export default {
           status: event.status,
           text: resultText,
           errorMessage: event.error?.message,
-          background: backgroundSubagent || backgroundShell,
-          childID,
-          exitCode:
-            event.result?.metadata?.exit ??
-            event.result?.metadata?.exitCode ??
-            event.result?.metadata?.exit_code ??
-            null,
-          timedOut: Boolean(event.result?.metadata?.timedOut),
-          executeToolCallsCount: Array.isArray(event.result?.metadata?.toolCalls)
-            ? event.result.metadata.toolCalls.length
-            : null,
         });
         const note = [unlockNote, footgun.deny ? footgun.message : null, nudge].filter(Boolean).join("\n\n");
         if (note && event.status === "completed") {

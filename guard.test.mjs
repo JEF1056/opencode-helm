@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import plugin from "./index.mjs";
-import { DEBUG_GUARD_RPC } from "./rpc-contract.mjs";
+import { HELM_RPC } from "./rpc-contract.mjs";
 import {
   PRUNED_OPENCODE_SKILLS,
   READ_ONLY_AGENTS,
@@ -21,12 +21,11 @@ import {
   evaluateShellPermission,
   evaluateWriteFootgun,
   getSubagentKind,
-  healEditInput,
   injectDirectivesIntoSubagentInput,
+  isNonCheckShell,
   isPlainFileInspectShell,
   loadCommandTemplates,
   maskPrivateTags,
-  outputSuppressed,
   pruneDirectiveFiles,
   pruneLedgerFiles,
   redactSecrets,
@@ -568,6 +567,29 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
   assert.match(compactUnlockedEvent.system[0].text, /omit stale superseded instructions/);
   assert.match(compactUnlockedEvent.system[0].text, /Do not read local src\/server files/);
 
+  const preCommitRead = {
+    sessionID: "smoke",
+    tool: "read",
+    input: { filePath: "pre.ts" },
+    status: "completed",
+    result: { content: "ok" },
+  };
+  hooks["tool.execute.after"](preCommitRead);
+  assert.doesNotMatch(preCommitRead.result.content, /auto-compacted/);
+
+  await hooks["session.context"]({
+    sessionID: "smoke",
+    messages: [{ id: "cmp-1", type: "compaction", status: "completed", summary: "s1" }],
+  });
+  await hooks["session.context"]({
+    sessionID: "smoke",
+    messages: [{ id: "cmp-1", type: "compaction", status: "completed", summary: "s1" }],
+  });
+  await hooks["session.context"]({
+    sessionID: "smoke",
+    messages: [{ id: "cmp-2", type: "compaction", status: "completed", summary: "s2" }],
+  });
+
   const afterEvent = {
     sessionID: "smoke",
     tool: "read",
@@ -608,36 +630,7 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
     }),
   );
 
-    const tmpFile = path.join(os.tmpdir(), `debug-guard-heal-${process.pid}.js`);
-    fs.writeFileSync(tmpFile, "function demo() {\n    const x = 1;\n    return x;\n}\n", "utf8");
-    try {
-      const editEvent = {
-        sessionID: "smoke",
-        tool: "edit",
-        input: {
-          filePath: tmpFile,
-          oldString: "  const x = 1;\n  return x;",
-          newString: "  const x = 2;\n  return x;",
-        },
-      };
-      hooks["tool.execute.before"](editEvent);
-      assert.equal(editEvent.input.oldString, "    const x = 1;\n    return x;");
-      assert.equal(editEvent.input.newString, "    const x = 2;\n    return x;");
-    } finally {
-      fs.rmSync(tmpFile, { force: true });
-    }
-
-    // Trigger explore_tip and diff_tip and verify telemetry events.jsonl captures all 4 events.
-    const bigRead = {
-      sessionID: "smoke",
-      tool: "read",
-      input: { filePath: "/repo/huge.ts" },
-      status: "completed",
-      result: { content: "x".repeat(21000) },
-    };
-    hooks["tool.execute.after"](bigRead);
-    assert.match(bigRead.result.content, /delegate multi-file searches or large log\/file mining to the `explore` subagent/);
-
+    // Trigger diff_tip and verify telemetry events.jsonl captures all events.
     for (const f of ["/repo/a.ts", "/repo/b.ts", "/repo/c.ts"]) {
       hooks["tool.execute.after"]({
         sessionID: "smoke",
@@ -693,64 +686,16 @@ test("plugin.setup wires skill, permission, session, and tool hooks", async () =
     assert.deepEqual(names, [
       "shell_guard",
       "question_unlock",
-      "edit_healed",
-      "explore_tip",
       "diff_tip",
       "circuit_breaker_gate",
     ]);
     assert.equal(telemetry[0].effect, "ask");
-    assert.equal(telemetry[2].reason, "indent-shift");
-    assert.equal(telemetry[5].target, "stuck.js");
+    assert.equal(telemetry[3].target, "stuck.js");
   } finally {
     fs.rmSync(eventsPath, { force: true });
     if (prevEventsPath === undefined) delete process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
     else process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH = prevEventsPath;
   }
-});
-
-test("healEditInput heals CRLF, trailing whitespace, and uniform indent shifts only when unique", () => {
-  const crlfFile = "alpha\r\nbeta\r\ngamma\r\n";
-  const crlfRes = healEditInput(
-    { filePath: "a.txt", oldString: "beta\ngamma", newString: "BETA\nGAMMA" },
-    () => crlfFile,
-  );
-  assert.equal(crlfRes.healed, true);
-  assert.equal(crlfRes.oldString, "beta\r\ngamma");
-  assert.equal(crlfRes.newString, "BETA\r\nGAMMA");
-
-  const trailFile = "  const a = 1;  \n  const b = 2;\n";
-  const trailRes = healEditInput(
-    { filePath: "a.js", oldString: "  const a = 1;\n  const b = 2;", newString: "  const a = 3;\n  const b = 2;" },
-    () => trailFile,
-  );
-  assert.equal(trailRes.healed, true);
-  assert.equal(trailRes.oldString, "  const a = 1;  \n  const b = 2;");
-
-  const indentFile = "function f() {\n    if (ok) {\n      return 1;\n    }\n}\n";
-  const indentRes = healEditInput(
-    {
-      filePath: "f.js",
-      oldString: "  if (ok) {\n    return 1;\n  }",
-      newString: "  if (ok) {\n    return 2;\n  }",
-    },
-    () => indentFile,
-  );
-  assert.equal(indentRes.healed, true);
-  assert.equal(indentRes.oldString, "    if (ok) {\n      return 1;\n    }");
-  assert.equal(indentRes.newString, "    if (ok) {\n      return 2;\n    }");
-
-  const ambiguousFile = "    foo();\n\n    foo();\n";
-  const ambRes = healEditInput(
-    { filePath: "dup.js", oldString: "  foo();", newString: "  bar();" },
-    () => ambiguousFile,
-  );
-  assert.equal(ambRes.healed, false);
-
-  const exactRes = healEditInput(
-    { filePath: "f.js", oldString: "    if (ok) {", newString: "    if (!ok) {" },
-    () => indentFile,
-  );
-  assert.equal(exactRes.healed, false);
 });
 
 test("createSessionModeTracker enforces /plan and /debug locks and auto-unlocks on approval", () => {
@@ -937,30 +882,9 @@ test("evaluateShellPermission enforces read-only rules on explore while allowing
   assert.equal(evaluateShellPermission("echo hi > ./out.txt", { agent: "explore" }).deny, true);
 });
 
-test("createStuckTracker emits one-shot non-blocking explore and multi-file diff tips", () => {
+test("createStuckTracker emits one-shot multi-file diff tips", () => {
   const events = [];
   const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-
-  // Small reads stay silent.
-  assert.equal(
-    tracker.recordToolAfter({ sessionID: "t1", tool: "read", input: { filePath: "a.ts" }, status: "completed", text: "x".repeat(5000) }),
-    null,
-  );
-  // Single >=20k read fires explore_tip once.
-  const tip1 = tracker.recordToolAfter({ sessionID: "t1", tool: "read", input: { filePath: "big.ts" }, status: "completed", text: "x".repeat(21000) });
-  assert.match(tip1, /`explore` subagent/);
-  assert.equal(
-    tracker.recordToolAfter({ sessionID: "t1", tool: "read", input: { filePath: "big2.ts" }, status: "completed", text: "x".repeat(25000) }),
-    null,
-  );
-
-  // Compaction resets exploration tracking, and calling explore/general silences future explore tips.
-  tracker.recordCompaction("t1");
-  tracker.recordToolAfter({ sessionID: "t1", tool: "subagent", input: { subagent_type: "explore", prompt: "mine log" }, status: "completed", text: "ok" });
-  assert.equal(
-    tracker.recordToolAfter({ sessionID: "t1", tool: "shell", input: { command: "node big.js" }, status: "completed", text: "y".repeat(50000) }),
-    null,
-  );
 
   // Diff tip: 1-2 files and /tmp or plan writes stay silent; >=3 workspace files + passing test triggers once; critic resets.
   for (const p of ["/tmp/scratch.js", `${os.homedir()}/.opencode/plan/p.md`, "/repo/one.ts", "/repo/two.ts"]) {
@@ -990,7 +914,7 @@ test("createStuckTracker emits one-shot non-blocking explore and multi-file diff
   }
   const dtipAfterReset = tracker.recordToolAfter({ sessionID: "t2", tool: "shell", input: { command: "swift test" }, status: "completed", text: "ok" });
   assert.match(dtipAfterReset, /1 file\(s\) edited \(8 edits\)/);
-  assert.deepEqual(events.map((e) => e.type), ["explore_tip", "diff_tip", "micro_edit_tip", "diff_tip"]);
+  assert.deepEqual(events.map((e) => e.type), ["diff_tip", "micro_edit_tip", "diff_tip"]);
 });
 
 test("createStuckTracker keeps all user directives verbatim in order (no length or slot filter)", () => {
@@ -1039,10 +963,8 @@ test("createStuckTracker temporarily gates same file after 2 ignored 3-strikes t
   assert.equal(tracker.evaluateGatedEdit("g1", "write", { filePath: "/tmp/probe.js" }).deny, false);
   assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: "/repo/src/other.js" }).deny, false);
 
-  // Critic PASS clears the gate immediately.
-  tracker.linkCriticChild("g1", "g1-c1");
-  tracker.recordCriticVerdict({ childID: "g1-c1", agent: "critic", verdict: "PASS" });
-  tracker.recordToolAfter({ sessionID: "g1", tool: "subagent", input: { subagent_type: "critic", prompt: "audit" }, status: "completed", text: "PASS", childID: "g1-c1" });
+  // Critic clears the gate immediately.
+  tracker.recordToolAfter({ sessionID: "g1", tool: "subagent", input: { subagent_type: "critic", prompt: "audit" }, status: "completed", text: "REFUTED" });
   assert.equal(tracker.evaluateGatedEdit("g1", "edit", { filePath: file }).deny, false);
 
   // User prompt also clears a gate immediately.
@@ -1056,103 +978,10 @@ test("createStuckTracker temporarily gates same file after 2 ignored 3-strikes t
   assert.deepEqual(events.filter((e) => e.type === "circuit_breaker_gate").length, 2);
 });
 
-test("analyst is read-only, suppresses explore_tip inside subagents, and acts as scout for main agent", () => {
+test("analyst is read-only", () => {
   assert.equal(READ_ONLY_AGENTS.has("analyst"), true);
   assert.equal(evaluateShellPermission("rm -rf /tmp/foo", { agent: "analyst" }).deny, true);
   assert.equal(evaluateShellPermission("git status", { agent: "analyst" }).deny, false);
-
-  const events = [];
-  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-
-  // Inside explore/analyst/critic subagents, huge reads must never emit explore_tip.
-  for (const agent of ["explore", "analyst", "critic"]) {
-    assert.equal(
-      tracker.recordToolAfter({
-        sessionID: `sub-${agent}`,
-        agent,
-        tool: "read",
-        input: { filePath: "/tmp/huge.log" },
-        status: "completed",
-        text: "x".repeat(60000),
-      }),
-      null,
-    );
-  }
-  assert.equal(events.some((e) => e.type === "explore_tip"), false);
-
-  // Calling analyst counts as a scout on the parent session.
-  tracker.recordToolAfter({
-    sessionID: "parent-a",
-    tool: "subagent",
-    input: { agent: "analyst", prompt: "analyze state machine" },
-    status: "completed",
-    text: "ok",
-  });
-  assert.equal(
-    tracker.recordToolAfter({
-      sessionID: "parent-a",
-      tool: "read",
-      input: { filePath: "/repo/big.ts" },
-      status: "completed",
-      text: "x".repeat(25000),
-    }),
-    null,
-  );
-});
-
-test("createStuckTracker fires explore_tip on breadth/consecutive reads and resets on user prompt", () => {
-  const events = [];
-  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-
-  // 5 distinct non-empty reads trigger explore_tip on the 5th file even when each is small.
-  for (let i = 1; i <= 4; i += 1) {
-    assert.equal(
-      tracker.recordToolAfter({
-        sessionID: "b1",
-        agent: "build",
-        tool: "read",
-        input: { filePath: `/repo/f${i}.ts` },
-        status: "completed",
-        text: "small",
-      }),
-      null,
-    );
-  }
-  const fifth = tracker.recordToolAfter({
-    sessionID: "b1",
-    agent: "build",
-    tool: "read",
-    input: { filePath: "/repo/f5.ts" },
-    status: "completed",
-    text: "small",
-  });
-  assert.match(fifth, /`explore` subagent/);
-
-  // New user prompt resets exploration state so >=6 consecutive greps/reads on 1 file triggers again.
-  tracker.onUserPrompt("b1", "Now check why auth fails");
-  for (let i = 1; i <= 5; i += 1) {
-    assert.equal(
-      tracker.recordToolAfter({
-        sessionID: "b1",
-        agent: "build",
-        tool: "grep",
-        input: { pattern: `p${i}`, path: "/repo/auth.ts" },
-        status: "completed",
-        text: "match",
-      }),
-      null,
-    );
-  }
-  const sixth = tracker.recordToolAfter({
-    sessionID: "b1",
-    agent: "build",
-    tool: "glob",
-    input: { pattern: "**/*.ts" },
-    status: "completed",
-    text: "a.ts",
-  });
-  assert.match(sixth, /`analyst`/);
-  assert.equal(events.filter((e) => e.type === "explore_tip").length, 2);
 });
 
 test("createStuckTracker emits soft subagent budget checkpoints and resets on prompt", () => {
@@ -1220,7 +1049,7 @@ test("createStuckTracker emits soft subagent budget checkpoints and resets on pr
   );
 });
 
-test("isPlainFileInspectShell and native_tool_tip nudge plain shell file reads without false positives", () => {
+test("isPlainFileInspectShell classifies plain shell file reads without false positives", () => {
   for (const cmd of [
     "sed -n '634160,634260p' /tmp/dbclient/frame1.beauty.js",
     "grep -n PKTTYPE /tmp/dbclient/frame1.beauty.js | head -40",
@@ -1246,43 +1075,6 @@ test("isPlainFileInspectShell and native_tool_tip nudge plain shell file reads w
   ]) {
     assert.equal(isPlainFileInspectShell(cmd), false, `expected false: ${cmd}`);
   }
-
-  const events = [];
-  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-  assert.equal(
-    tracker.recordToolAfter({
-      sessionID: "nt1",
-      agent: "explore",
-      tool: "shell",
-      input: { command: "sed -n '1,50p' /tmp/a.js" },
-      status: "completed",
-      text: "code",
-    }),
-    null,
-  );
-  const second = tracker.recordToolAfter({
-    sessionID: "nt1",
-    agent: "explore",
-    tool: "shell",
-    input: { command: "grep -n foo /tmp/a.js" },
-    status: "completed",
-    text: "12:foo",
-  });
-  assert.match(second, /Prefer built-in read/);
-
-  // Cooldown suppresses 3rd consecutive plain shell inspect; real python3/awk never trigger it.
-  assert.equal(
-    tracker.recordToolAfter({
-      sessionID: "nt1",
-      agent: "explore",
-      tool: "shell",
-      input: { command: "head -30 /tmp/a.js" },
-      status: "completed",
-      text: "top",
-    }),
-    null,
-  );
-  assert.equal(events.filter((e) => e.type === "native_tool_tip").length, 1);
 });
 
 test("enrichSubagentDescription appends proactive delegation guidance idempotently", () => {
@@ -1290,56 +1082,6 @@ test("enrichSubagentDescription appends proactive delegation guidance idempotent
   const once = enrichSubagentDescription(base);
   assert.equal(once.includes(SUBAGENT_TOOL_GUIDANCE), true);
   assert.equal(enrichSubagentDescription(once), once);
-});
-
-test("createStuckTracker emits probe_churn_tip at >=4 /tmp probes and resets on critic, analyst, or prompt", () => {
-  const events = [];
-  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-
-  // Subagents never trigger probe_churn_tip.
-  for (let i = 1; i <= 5; i += 1) {
-    assert.equal(
-      tracker.recordToolAfter({ sessionID: "sub-p", agent: "explore", tool: "write", input: { filePath: `/tmp/sub${i}.js` }, status: "completed", text: "ok" }),
-      null,
-    );
-  }
-
-  // First 3 distinct /tmp scripts stay silent; 4th triggers Premise check.
-  for (let i = 1; i <= 3; i += 1) {
-    assert.equal(
-      tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: `/tmp/probe${i}.js` }, status: "completed", text: "ok" }),
-      null,
-    );
-  }
-  const fourth = tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: "/tmp/probe4.js" }, status: "completed", text: "ok" });
-  assert.match(fourth, /Premise check \(4 scratch scripts in \/tmp without an independent audit\)/);
-
-  // Cooldown suppresses immediate 5th; critic resets count + cooldown so 4 new probes fire again.
-  assert.equal(
-    tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: "/tmp/probe5.js" }, status: "completed", text: "ok" }),
-    null,
-  );
-  tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "subagent", input: { agent: "critic", prompt: "audit" }, status: "completed", text: "PASS" });
-  for (let i = 1; i <= 3; i += 1) {
-    assert.equal(
-      tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "edit", input: { filePath: `/tmp/next${i}.js` }, status: "completed", text: "ok" }),
-      null,
-    );
-  }
-  const afterCritic = tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "edit", input: { filePath: "/tmp/next4.js" }, status: "completed", text: "ok" });
-  assert.match(afterCritic, /Premise check \(4 scratch scripts/);
-
-  // Analyst and user prompt also reset tmpProbeFiles.
-  tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "subagent", input: { agent: "analyst", prompt: "deep check" }, status: "completed", text: "ok" });
-  tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: "/tmp/post_a1.js" }, status: "completed", text: "ok" });
-  tracker.onUserPrompt("p1", "New angle");
-  for (let i = 1; i <= 3; i += 1) {
-    assert.equal(
-      tracker.recordToolAfter({ sessionID: "p1", agent: "build", tool: "write", input: { filePath: `/tmp/post_u${i}.js` }, status: "completed", text: "ok" }),
-      null,
-    );
-  }
-  assert.equal(events.filter((e) => e.type === "probe_churn_tip").length, 2);
 });
 
 test("createStuckTracker emits micro_edit_tip at 6 sequential same-file edits and resets on shell check or file switch", () => {
@@ -1378,9 +1120,10 @@ test("resolveShellCheckinMs defaults to 5 min and honors options/env overrides",
   assert.equal(resolveShellCheckinMs({}, {}), 300_000);
   assert.equal(resolveShellCheckinMs({ shellCheckinSeconds: 90 }, {}), 90_000);
   assert.equal(resolveShellCheckinMs({ shellCheckinMinutes: 2.5 }, {}), 150_000);
-  assert.equal(resolveShellCheckinMs({ shellCheckinSeconds: 0 }, { OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC: "10" }), 0);
-  assert.equal(resolveShellCheckinMs({}, { OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC: "45" }), 45_000);
-  assert.equal(resolveShellCheckinMs({ shellCheckinSeconds: -5 }, { OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC: "bad" }), 300_000);
+  assert.equal(resolveShellCheckinMs({ shellCheckinSeconds: 0 }, { OPENCODE_HELM_SHELL_CHECKIN_SEC: "10" }), 0);
+  assert.equal(resolveShellCheckinMs({}, { OPENCODE_HELM_SHELL_CHECKIN_SEC: "45" }), 45_000);
+  assert.equal(resolveShellCheckinMs({}, { OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC: "25" }), 25_000);
+  assert.equal(resolveShellCheckinMs({ shellCheckinSeconds: -5 }, { OPENCODE_HELM_SHELL_CHECKIN_SEC: "bad" }), 300_000);
 });
 
 test("createShellWatchdog schedules one-shot check-ins for owned background shells and cancels cleanly", () => {
@@ -1669,93 +1412,6 @@ test("evaluateShellPermission asks before live OpenCode/opencode-mem sqlite3 wri
   );
 });
 
-test("createStuckTracker emits sqlite_wal_tip on database lock and single-file .db copy without false positives", () => {
-  const events = [];
-  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-
-  const lockNudge = tracker.recordToolAfter({
-    sessionID: "wal1",
-    agent: "build",
-    tool: "shell",
-    input: { command: 'sqlite3 /tmp/test.db "SELECT 1;"' },
-    status: "completed",
-    text: "Error: in prepare, database is locked (5)\n\nExit code: 1",
-  });
-  assert.match(lockNudge, /SQLite WAL note/);
-  assert.deepEqual(events[0], { type: "sqlite_wal_tip", sessionID: "wal1", reason: "locked" });
-
-  tracker.onUserPrompt("wal1", "retry");
-  const copyNudge = tracker.recordToolAfter({
-    sessionID: "wal1",
-    agent: "build",
-    tool: "shell",
-    input: { command: "cp /path/project_4d88_shard_0.db /tmp/memscan.db" },
-    status: "completed",
-    text: "",
-  });
-  assert.match(copyNudge, /stale snapshot/);
-  assert.deepEqual(events[1], { type: "sqlite_wal_tip", sessionID: "wal1", reason: "stale_copy" });
-
-  tracker.onUserPrompt("wal1", "copy with wal");
-  assert.equal(
-    tracker.recordToolAfter({
-      sessionID: "wal1",
-      agent: "build",
-      tool: "shell",
-      input: { command: "cp /path/foo.db* /tmp/" },
-      status: "completed",
-      text: "",
-    }),
-    null,
-  );
-  assert.equal(
-    tracker.recordToolAfter({
-      sessionID: "wal1",
-      agent: "build",
-      tool: "shell",
-      input: { command: "cp /path/foo.db /path/foo.db-wal /tmp/" },
-      status: "completed",
-      text: "",
-    }),
-    null,
-  );
-});
-
-test("createStuckTracker emits dir_walk_tip on small directory walks without burning explore_tip", () => {
-  const events = [];
-  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-
-  for (let i = 1; i <= 5; i += 1) {
-    const res = tracker.recordToolAfter({
-      sessionID: "dir1",
-      agent: "build",
-      tool: "read",
-      input: { filePath: `/repo/dir${i}` },
-      status: "completed",
-      text: `Read directory /repo/dir${i}, entries 1-2\na/\nb/`,
-    });
-    if (i === 3) {
-      assert.match(res, /walked 3\+ directories/);
-    } else {
-      assert.equal(res, null);
-    }
-  }
-
-  assert.equal(events.some((e) => e.type === "explore_tip"), false);
-  assert.equal(events.filter((e) => e.type === "dir_walk_tip").length, 1);
-
-  const bigRead = tracker.recordToolAfter({
-    sessionID: "dir1",
-    agent: "build",
-    tool: "read",
-    input: { filePath: "/repo/big.user.js" },
-    status: "completed",
-    text: "x".repeat(20_000),
-  });
-  assert.match(bigRead, /`explore` subagent/);
-  assert.equal(events.filter((e) => e.type === "explore_tip").length, 1);
-});
-
 test("autoBoundReadInput resolves relative paths, bounds >24KB text files, and skips images/PDFs/dirs/explicit limit", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "debug-guard-read-"));
   try {
@@ -1809,30 +1465,6 @@ test("getSubagentKind only counts actual spawn calls in execute tool", () => {
     null,
   );
   assert.equal(getSubagentKind("subagent", { agent: "critic" }), "critic");
-});
-
-test("native_tool_tip fires at 2 and 6 then stays silent for the turn", () => {
-  const events = [];
-  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-  const fires = [];
-  for (let i = 1; i <= 10; i += 1) {
-    const out = tracker.recordToolAfter({
-      sessionID: "nt-cap",
-      agent: "analyst",
-      tool: "shell",
-      input: { command: `sed -n '${i},${i + 10}p' /tmp/a.js` },
-      status: "completed",
-      text: "ok",
-    });
-    if (out) fires.push({ step: i, out });
-  }
-  assert.deepEqual(
-    fires.map((f) => f.step),
-    [2, 6],
-  );
-  assert.match(fires[0].out, /Prefer built-in read/);
-  assert.match(fires[1].out, /Batching reminder/);
-  assert.equal(events.filter((e) => e.type === "native_tool_tip").length, 2);
 });
 
 test("directives redesign: 43-msg session, 4714-char brief, template strip, over-budget, compaction sync, revert purge, multi-session persistence, and substring injection", () => {
@@ -2151,21 +1783,10 @@ test("Bug 1 & 2 fixes: context hook prefers ctx.session.context() over post-gm e
   }
 });
 
-test("H: subagent guidance and explore_tip use capability wording and maxParallelSubagents without model names", () => {
+test("H: subagent guidance uses capability wording and maxParallelSubagents without model names", () => {
   assert.doesNotMatch(SUBAGENT_TOOL_GUIDANCE, /ml-1|qwen|#low|#high/i);
   assert.match(buildSubagentGuidance(5), /up to 5 independent calls/);
   assert.doesNotMatch(buildSubagentGuidance(5), /ml-1|qwen|#low|#high/i);
-
-  const tracker = createStuckTracker({ maxParallelSubagents: 4 });
-  const tip = tracker.recordToolAfter({
-    sessionID: "h1",
-    tool: "read",
-    input: { filePath: "/repo/big.log" },
-    status: "completed",
-    text: "x".repeat(16500),
-  });
-  assert.match(tip, /up to 4 in parallel/);
-  assert.doesNotMatch(tip, /ml-1|qwen|#low|#high/i);
 });
 
 test("A: stopAttempts null default, advisory check-ins at 8/16, probes without edits, disproven, and opt-in stopMode", () => {
@@ -2189,7 +1810,7 @@ test("A: stopAttempts null default, advisory check-ins at 8/16, probes without e
   // Record a disproven hypothesis; must NOT reset attemptsSinceProgress
   for (let i = 0; i < 4; i += 1) {
     tracker.recordToolAfter({ sessionID: "a1", tool: "edit", input: { filePath: `/repo/src/mod${i}.py` }, status: "completed", text: "ok" });
-    tracker.recordToolAfter({ sessionID: "a1", tool: "shell", input: { command: "python3 mod.py" }, status: "completed", text: "FAIL" });
+    tracker.recordToolAfter({ sessionID: "a1", tool: "shell", input: { command: "python3 mod.py" }, status: "completed", text: "ok" });
   }
   assert.equal(tracker.getSessionState("a1").attemptsSinceProgress, 4);
   tracker.recordProgress("a1", { action: "disproven", hypothesis: "Timeout is DNS", evidence: "app.py:42" });
@@ -2200,7 +1821,7 @@ test("A: stopAttempts null default, advisory check-ins at 8/16, probes without e
   let eighthNote = null;
   for (let i = 4; i < 8; i += 1) {
     tracker.recordToolAfter({ sessionID: "a1", tool: "edit", input: { filePath: `/repo/src/mod${i}.py` }, status: "completed", text: "ok" });
-    eighthNote = tracker.recordToolAfter({ sessionID: "a1", tool: "shell", input: { command: "python3 mod.py" }, status: "completed", text: "FAIL" });
+    eighthNote = tracker.recordToolAfter({ sessionID: "a1", tool: "shell", input: { command: "python3 mod.py" }, status: "completed", text: "ok" });
   }
   assert.match(eighthNote, /Progress check-in: 8 attempt\(s\) since last milestone \(8 total; 1 disproven\)/);
   assert.equal(tracker.evaluateGatedEdit("a1", "edit", { filePath: "/repo/src/mod0.py" }).deny, false);
@@ -2208,21 +1829,19 @@ test("A: stopAttempts null default, advisory check-ins at 8/16, probes without e
   // Reach 16 attempts -> alert_attempts fires, still non-blocking
   for (let i = 8; i < 16; i += 1) {
     tracker.recordToolAfter({ sessionID: "a1", tool: "edit", input: { filePath: `/repo/src/m${i}.rs` }, status: "completed", text: "ok" });
-    tracker.recordToolAfter({ sessionID: "a1", tool: "shell", input: { command: "cargo run" }, status: "completed", text: "FAIL" });
+    tracker.recordToolAfter({ sessionID: "a1", tool: "shell", input: { command: "cargo run" }, status: "completed", text: "ok" });
   }
   assert.equal(events.filter((e) => e.type === "alert_attempts").length, 1);
   assert.equal(tracker.evaluateGatedEdit("a1", "edit", { filePath: "/repo/src/m0.rs" }).deny, false);
 
-  // Opt-in stopAttempts with stopMode: "gate" blocks after failed threshold; reached alone does not reset hard stop, only real user prompt does
+  // Opt-in stopAttempts with stopMode: "gate" blocks after threshold until reached
   const gatedTracker = createStuckTracker({ stopAttempts: 2, stopMode: "gate" });
   for (let i = 0; i < 2; i += 1) {
     gatedTracker.recordToolAfter({ sessionID: "a2", tool: "edit", input: { filePath: "/repo/a.js" }, status: "completed", text: "ok" });
-    gatedTracker.recordToolAfter({ sessionID: "a2", tool: "shell", input: { command: "node a.js" }, status: "completed", text: "FAIL" });
+    gatedTracker.recordToolAfter({ sessionID: "a2", tool: "shell", input: { command: "node a.js" }, status: "completed", text: "ok" });
   }
   assert.equal(gatedTracker.evaluateGatedEdit("a2", "edit", { filePath: "/repo/a.js" }).deny, true);
   gatedTracker.recordProgress("a2", { action: "reached", milestone: "Fixed parser", evidence: "a.js:10" });
-  assert.equal(gatedTracker.evaluateGatedEdit("a2", "edit", { filePath: "/repo/a.js" }).deny, true);
-  gatedTracker.onUserPrompt("a2", "Continue with a different approach");
   assert.equal(gatedTracker.evaluateGatedEdit("a2", "edit", { filePath: "/repo/a.js" }).deny, false);
 });
 
@@ -2255,6 +1874,9 @@ test("B: isCheckRun excludes plain inspect, isCheckPass excludes syntax/help/non
   // Plain grep over logs containing FAIL must NOT count as a check failure
   tracker.recordToolAfter({ sessionID: "b1", tool: "edit", input: { filePath: "/repo/app.py" }, status: "completed", text: "ok" });
   tracker.recordToolAfter({ sessionID: "b1", tool: "shell", input: { command: "grep FAIL old.log" }, status: "completed", text: "FAIL: old error" });
+  // Ad-hoc /tmp probe scripts that exit 0 and print "failed" in log lines must NOT set lastCheck to failed
+  tracker.recordToolAfter({ sessionID: "b1", tool: "shell", input: { command: "python3 /tmp/probe_keys.py > /tmp/keys.log 2>&1; grep -E 'OK' /tmp/keys.log" }, status: "completed", text: "login failed in packet log" });
+  assert.equal(tracker.getSessionState("b1").lastCheck, null);
   // Syntax/help/non-declared-check commands must NOT clear awaitingCheckTarget / fixCycles
   tracker.recordToolAfter({ sessionID: "b1", tool: "shell", input: { command: "python3 -m py_compile /repo/app.py" }, status: "completed", text: "" });
   tracker.recordToolAfter({ sessionID: "b1", tool: "shell", input: { command: "python3 /repo/app.py --help" }, status: "completed", text: "usage:" });
@@ -2273,7 +1895,7 @@ test("B: isCheckRun excludes plain inspect, isCheckPass excludes syntax/help/non
   t2.recordToolAfter({ sessionID: "b2", tool: "shell", input: { command: "node /repo/index.js" }, status: "completed", text: "FAIL" });
   assert.equal(t2.getSessionState("b2").lastCheck.passed, false);
 
-  // Gate #1 unlocks on progress(disproven) or critic VERDICT: PASS; analyst & bare read-only probe do NOT unlock
+  // Soft-gate unlocks on analyst, progress disproven, and declared check pass — NOT read-only shell commands
   const tripTwice = (t, sid, file) => {
     for (let i = 0; i < 6; i += 1) {
       t.recordToolAfter({ sessionID: sid, tool: "edit", input: { filePath: file }, status: "completed", text: "ok" });
@@ -2284,57 +1906,27 @@ test("B: isCheckRun excludes plain inspect, isCheckPass excludes syntax/help/non
   const tUnlock = createStuckTracker();
   tripTwice(tUnlock, "u1", "/repo/server.js");
   assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, true);
-  // Analyst does NOT unlock
   tUnlock.recordToolAfter({ sessionID: "u1", tool: "subagent", input: { agent: "analyst", prompt: "inspect" }, status: "completed", text: "done" });
-  assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, true);
-  // Bare read-only shell probe does NOT unlock
-  tUnlock.recordToolAfter({ sessionID: "u1", tool: "shell", input: { command: "git diff /repo/server.js" }, status: "completed", text: "diff" });
-  assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, true);
-  // Gate #1 unlocks on progress(disproven) and resets breakerTripsByTarget for full 6-cycle Gate #2 spacing
-  tUnlock.recordProgress("u1", { action: "disproven", hypothesis: "port conflict", evidence: "lsof empty" });
   assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, false);
-  assert.equal(tUnlock.getSessionState("u1").gateCount, 1);
 
-  // Gate #2 arms Clean-Room Reset: progress(disproven) stays locked until fresh critic/analyst runs
   tripTwice(tUnlock, "u1", "/repo/server.js");
   assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, true);
-  assert.equal(tUnlock.getSessionState("u1").gateCount, 2);
-  assert.equal(tUnlock.getSessionState("u1").cleanRoomRequired, true);
-  const blockedDisproven = tUnlock.recordProgress("u1", { action: "disproven", hypothesis: "bad env", evidence: "checked" });
-  assert.match(blockedDisproven, /Clean-Room Reset is active/);
+  tUnlock.recordProgress("u1", { action: "disproven", hypothesis: "port conflict", evidence: "lsof empty" });
+  assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, false);
+
+  tripTwice(tUnlock, "u1", "/repo/server.js");
   assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, true);
-  // Fresh analyst marks cleanRoomVerifiedSinceArm=true, then disproven unlocks
-  tUnlock.recordToolAfter({ sessionID: "u1", tool: "subagent", input: { agent: "analyst", prompt: "clean room" }, status: "completed", text: "done" });
-  tUnlock.recordProgress("u1", { action: "disproven", hypothesis: "stale cache", evidence: "checked" });
+  tUnlock.recordToolAfter({ sessionID: "u1", tool: "shell", input: { command: "git diff /repo/server.js" }, status: "completed", text: "diff" });
+  tUnlock.recordToolAfter({ sessionID: "u1", tool: "shell", input: { command: "tail -20 /tmp/run.log" }, status: "completed", text: "log" });
+  assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, true);
+  tUnlock.recordProgress("u1", { action: "plan", milestones: ["Fix server"], check: "node test.js" });
+  tUnlock.recordToolAfter({ sessionID: "u1", tool: "shell", input: { command: "node test.js" }, status: "completed", text: "ok" });
   assert.equal(tUnlock.evaluateGatedEdit("u1", "edit", { filePath: "/repo/server.js" }).deny, false);
 
   // Advisory gateMode never blocks
   const adv = createStuckTracker({ gateMode: "advisory" });
   tripTwice(adv, "adv1", "/repo/main.rs");
   assert.equal(adv.evaluateGatedEdit("adv1", "edit", { filePath: "/repo/main.rs" }).deny, false);
-});
-
-test("C: serial_turn_tip fires once after 8 single-call read-only turns; check_command_tip fires once after 4 run+2-inspect cycles", () => {
-  const events = [];
-  const tracker = createStuckTracker({ onEvent: (type, detail) => events.push({ type, ...detail }) });
-
-  for (let i = 0; i < 8; i += 1) {
-    tracker.onTurnBoundary("c1");
-    const out = tracker.recordToolAfter({ sessionID: "c1", tool: "read", input: { filePath: `/repo/f${i}.ts` }, status: "completed", text: "ok" });
-    if (i === 7) assert.match(out, /consecutive single-call read-only turns/);
-    else if (out !== null) assert.doesNotMatch(out, /consecutive single-call/);
-  }
-  tracker.onTurnBoundary("c1");
-  assert.equal(tracker.recordToolAfter({ sessionID: "c1", tool: "read", input: { filePath: "/repo/f9.ts" }, status: "completed", text: "ok" }), null);
-  assert.equal(events.filter((e) => e.type === "serial_turn_tip").length, 1);
-
-  for (let i = 0; i < 4; i += 1) {
-    tracker.recordToolAfter({ sessionID: "c2", tool: "shell", input: { command: "cargo run --bin app" }, status: "completed", text: "done" });
-    tracker.recordToolAfter({ sessionID: "c2", tool: "read", input: { filePath: "/repo/out1.log" }, status: "completed", text: "a" });
-    const out = tracker.recordToolAfter({ sessionID: "c2", tool: "grep", input: { pattern: "err" }, status: "completed", text: "b" });
-    if (i === 3) assert.match(out, /run the same target 4 times/);
-  }
-  assert.equal(events.filter((e) => e.type === "check_command_tip").length, 1);
 });
 
 test("D, F, I: <private> masking, env secret redaction, 0600/0700 perms, model telemetry, and RPC getSessionState across restarts", async () => {
@@ -2359,7 +1951,7 @@ test("D, F, I: <private> masking, env secret redaction, 0600/0700 perms, model t
     const emittedEvents = [];
     const addedTools = new Map();
     const ctx = {
-      options: { directivesDir, ledgerDir, serialTurns: 2 },
+      options: { directivesDir, ledgerDir },
       skill: { async transform() {} },
       permission: { async hook(name, cb) { hooks[`permission.${name}`] = cb; } },
       session: { async hook(name, cb) { hooks[`session.${name}`] = cb; } },
@@ -2383,8 +1975,9 @@ test("D, F, I: <private> masking, env secret redaction, 0600/0700 perms, model t
 
     const teardown = await plugin.setup(ctx);
     assert.equal(rpcRegistrations.length, 1);
-    assert.equal(rpcRegistrations[0].contract, DEBUG_GUARD_RPC);
+    assert.equal(rpcRegistrations[0].contract, HELM_RPC);
     assert.equal(addedTools.has("progress"), true);
+    assert.equal(addedTools.has("antigravity"), true);
 
     // Docs-only / unused session stays inert
     const emptyState = await rpcRegistrations[0].impl.getSessionState({ sessionID: "docs-only" });
@@ -2432,11 +2025,12 @@ test("D, F, I: <private> masking, env secret redaction, 0600/0700 perms, model t
     assert.match(compText, /## Progress Ledger/);
     assert.equal(compText.includes("token123"), false);
 
-    // Trigger serial_turn_tip (serialTurns: 2) -> verify { model, followed } in events.jsonl
+    // Trigger diff_tip -> verify { model, followed } in events.jsonl
     await hooks["session.context"]({ sessionID: "dfi-1", model: "anthropic/claude-sonnet-4", messages: [] });
-    hooks["tool.execute.after"]({ sessionID: "dfi-1", tool: "read", input: { filePath: "a.js" }, status: "completed", result: { content: "ok" } });
-    await hooks["session.context"]({ sessionID: "dfi-1", model: "anthropic/claude-sonnet-4", messages: [] });
-    hooks["tool.execute.after"]({ sessionID: "dfi-1", tool: "read", input: { filePath: "b.js" }, status: "completed", result: { content: "ok" } });
+    for (const f of ["/repo/d1.js", "/repo/d2.js", "/repo/d3.js"]) {
+      hooks["tool.execute.after"]({ sessionID: "dfi-1", tool: "edit", input: { filePath: f }, status: "completed", result: { content: "ok" } });
+    }
+    hooks["tool.execute.after"]({ sessionID: "dfi-1", tool: "shell", input: { command: "npm test" }, status: "completed", result: { content: "ok" } });
 
     const ledgerFile = path.join(ledgerDir, "dfi-1.json");
     assert.equal(fs.statSync(ledgerDir).mode & 0o777, 0o700);
@@ -2444,9 +2038,9 @@ test("D, F, I: <private> masking, env secret redaction, 0600/0700 perms, model t
     assert.equal(fs.readFileSync(ledgerFile, "utf8").includes("token123"), false);
 
     const eventsLines = fs.readFileSync(eventsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    const serialEv = eventsLines.find((e) => e.event === "serial_turn_tip");
-    assert.equal(serialEv.model, "anthropic/claude-sonnet-4");
-    assert.equal("followed" in serialEv, true);
+    const diffEv = eventsLines.find((e) => e.event === "diff_tip");
+    assert.equal(diffEv.model, "anthropic/claude-sonnet-4");
+    assert.equal("followed" in diffEv, true);
     assert.ok(emittedEvents.some((e) => e.ev === "updated" && e.payload.sessionID === "dfi-1"));
 
     // Verify RPC getSessionState returns persisted ledger across restart (fresh setup)
@@ -2532,8 +2126,7 @@ test("Narrative checklist: progress({ goal, focus, steps }), plan/reached sync, 
       status: "completed",
       text: "2",
     });
-    assert.equal(tracker.getSessionState("nc-1").totalAttempts, 1);
-    assert.equal(tracker.getSessionState("nc-1").attemptsSinceProgress, 0);
+    assert.equal(tracker.getSessionState("nc-1").attemptsSinceProgress, 1);
 
     tracker.recordProgress(
       "nc-1",
@@ -2622,82 +2215,19 @@ test("Narrative checklist: progress({ goal, focus, steps }), plan/reached sync, 
   }
 });
 
-test("G3 stale-checklist reminder fires on pivot, check pass, compaction, and 10-tool cadence; silent without open steps", () => {
-  const events = [];
-  const tracker = createStuckTracker({
-    onEvent: (type, detail) => events.push({ type, detail }),
-  });
-
-  // Mark explore used so explore_tip doesn't mask stale-checklist assertions
-  tracker.recordToolAfter({ sessionID: "st-empty", tool: "subagent", input: { subagent_type: "explore", prompt: "scan" }, status: "completed", text: "ok" });
-  tracker.recordToolAfter({ sessionID: "st-1", tool: "subagent", input: { subagent_type: "explore", prompt: "scan" }, status: "completed", text: "ok" });
-
-  // 1. Silent when no steps declared (G3)
-  for (let i = 0; i < 12; i += 1) {
-    assert.equal(
-      tracker.recordToolAfter({ sessionID: "st-empty", tool: "read", input: { filePath: "a.js", offset: i * 10 + 1 }, status: "completed", text: "ok" }),
-      null,
-    );
-  }
-  assert.equal(events.filter((e) => e.type === "progress_stale_tip").length, 0);
-
-  // 2. Active step: user pivot + 3 tool calls
-  tracker.recordProgress("st-1", {
-    goal: "Fix farm",
-    focus: "Reading farm.py",
-    steps: [
-      { title: "Read farm.py", status: "in_progress" },
-      { title: "Verify farm", status: "pending" },
-    ],
-    check: "npm test",
-  });
-  tracker.onUserPrompt("st-1", "Actually pivot to userscript recording");
-  tracker.recordToolAfter({ sessionID: "st-1", tool: "subagent", input: { subagent_type: "explore", prompt: "scan" }, status: "completed", text: "ok" });
-  assert.equal(tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "a.js" }, status: "completed", text: "ok" }), null);
-  const pivotTip = tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "b.js" }, status: "completed", text: "ok" });
-  assert.match(pivotTip, /from before the latest user message/);
-  assert.equal(events.at(-1).detail.reason, "pivot");
-
-  // 3. Compaction + 2 tool calls
-  tracker.recordCompaction("st-1");
-  assert.equal(tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "d.js" }, status: "completed", text: "ok" }), null);
-  const compactTip = tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "e.js" }, status: "completed", text: "ok" });
-  assert.match(compactTip, /Progress checklist still shows "Read farm\.py"/);
-  assert.equal(events.at(-1).detail.reason, "compaction");
-
-  // 4. Passing check + >= 2 tool calls
-  assert.equal(tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "f.js" }, status: "completed", text: "ok" }), null);
-  const passTip = tracker.recordToolAfter({ sessionID: "st-1", tool: "shell", input: { command: "npm test" }, status: "completed", text: "ok" });
-  assert.match(passTip, /Progress checklist still shows "Read farm\.py"/);
-  assert.equal(events.at(-1).detail.reason, "check_pass");
-
-  // 5. 10-tool cadence resets when progress is called
-  for (let i = 0; i < 6; i += 1) {
-    assert.equal(tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "a.js", offset: i + 1 }, status: "completed", text: "ok" }), null);
-  }
-  tracker.recordProgress("st-1", { focus: "Still reading", steps: [{ title: "Read farm.py", status: "in_progress" }] });
-  for (let i = 0; i < 9; i += 1) {
-    assert.equal(tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "a.js", offset: i + 20 }, status: "completed", text: "ok" }), null);
-  }
-  const cadenceTip = tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "a.js", offset: 30 }, status: "completed", text: "ok" });
-  assert.match(cadenceTip, /Progress checklist still shows "Read farm\.py"/);
-  assert.equal(events.at(-1).detail.reason, "cadence");
-
-  // 6. Silent once all steps are done
-  tracker.recordProgress("st-1", { steps: [{ title: "Read farm.py", status: "done" }] });
-  for (let i = 0; i < 12; i += 1) {
-    assert.equal(tracker.recordToolAfter({ sessionID: "st-1", tool: "read", input: { filePath: "a.js", offset: i + 40 }, status: "completed", text: "ok" }), null);
-  }
-});
-
-test("Default runtime state paths resolve under OPENCODE_DEBUG_GUARD_STATE_DIR outside plugin directory", async () => {
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "guard-state-dir-"));
+test("Default runtime state paths resolve under OPENCODE_HELM_STATE_DIR and legacy OPENCODE_DEBUG_GUARD_STATE_DIR outside plugin directory", async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "helm-state-dir-"));
+  const prevHelmStateDir = process.env.OPENCODE_HELM_STATE_DIR;
+  const prevHelmEventsPath = process.env.OPENCODE_HELM_EVENTS_PATH;
+  const prevHelmTelemetry = process.env.OPENCODE_HELM_TELEMETRY;
   const prevStateDir = process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
   const prevEventsPath = process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
   const prevTelemetry = process.env.OPENCODE_DEBUG_GUARD_TELEMETRY;
-  process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = tmpState;
+  process.env.OPENCODE_HELM_STATE_DIR = tmpState;
+  delete process.env.OPENCODE_HELM_EVENTS_PATH;
+  delete process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
   delete process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
-  process.env.OPENCODE_DEBUG_GUARD_TELEMETRY = "1";
+  process.env.OPENCODE_HELM_TELEMETRY = "1";
   try {
     const hooks = {};
     const addedTools = new Map();
@@ -2724,34 +2254,22 @@ test("Default runtime state paths resolve under OPENCODE_DEBUG_GUARD_STATE_DIR o
       { goal: "Test state", focus: "Running", steps: [{ title: "Step 1", status: "in_progress" }] },
       { sessionID: "state-1", directory: tmpState },
     );
-    await hooks["tool.execute.after"]({
-      sessionID: "state-1",
-      tool: "read",
-      input: { filePath: "missing.txt" },
-      status: "completed",
-      result: { content: "ok" },
-    });
-    // Trigger an event so events.jsonl is written
-    await hooks["tool.execute.after"]({
-      sessionID: "state-1",
-      tool: "shell",
-      input: { command: "cat a.txt && cat b.txt" },
-      status: "completed",
-      result: { content: "ok" },
-    });
-    await hooks["tool.execute.after"]({
-      sessionID: "state-1",
-      tool: "shell",
-      input: { command: "cat c.txt" },
-      status: "completed",
-      result: { content: "ok" },
-    });
+    await addedTools.get("progress").execute(
+      { action: "disproven", hypothesis: "old assumption", evidence: "app.js:1" },
+      { sessionID: "state-1", directory: tmpState },
+    );
 
     assert.equal(fs.existsSync(path.join(tmpState, "directives", "state-1.json")), true);
     assert.equal(fs.existsSync(path.join(tmpState, "ledger", "state-1.json")), true);
     assert.equal(fs.existsSync(path.join(tmpState, "events.jsonl")), true);
     if (typeof teardown === "function") teardown();
   } finally {
+    if (prevHelmStateDir === undefined) delete process.env.OPENCODE_HELM_STATE_DIR;
+    else process.env.OPENCODE_HELM_STATE_DIR = prevHelmStateDir;
+    if (prevHelmEventsPath === undefined) delete process.env.OPENCODE_HELM_EVENTS_PATH;
+    else process.env.OPENCODE_HELM_EVENTS_PATH = prevHelmEventsPath;
+    if (prevHelmTelemetry === undefined) delete process.env.OPENCODE_HELM_TELEMETRY;
+    else process.env.OPENCODE_HELM_TELEMETRY = prevHelmTelemetry;
     if (prevStateDir === undefined) delete process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
     else process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = prevStateDir;
     if (prevEventsPath === undefined) delete process.env.OPENCODE_DEBUG_GUARD_EVENTS_PATH;
@@ -2823,647 +2341,339 @@ test("buildSessionState marks checklistStale after 10 tools or >=5m gap and rese
   }
 });
 
-test("syncDirectivesFromMessages ignores [debug-guard] synthetic steer messages", () => {
+test("syncDirectivesFromMessages ignores [helm] and legacy [debug-guard] synthetic steer messages", () => {
   const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
   tracker.syncDirectivesFromMessages("dir-steer", [
     { id: "u1", role: "user", content: "Never use mocks" },
-    { id: "u2", role: "user", content: "[debug-guard] Your Progress checklist is out of date — call progress({ focus, steps })" },
-    { id: "u3", role: "user", metadata: { source: "debug-guard" }, content: "Other synthetic steer" },
+    { id: "u2", role: "user", content: "[helm] Your Progress checklist is out of date — call progress({ focus, steps })" },
+    { id: "u2b", role: "user", content: "[debug-guard] Legacy synthetic steer" },
+    { id: "u3", role: "user", metadata: { source: "helm" }, content: "Other synthetic steer" },
   ]);
   assert.deepEqual(tracker.getPinnedDirectives("dir-steer"), ["Never use mocks"]);
 });
 
-test("index.mjs emits synthetic steer on progress_stale_tip and skips prompt hook for debug-guard source", async () => {
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "guard-steer-"));
-  const prevStateDir = process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
-  process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = tmpState;
-  try {
-    const hooks = {};
-    const addedTools = new Map();
-    const syntheticCalls = [];
-    const teardown = await plugin.setup({
-      skill: { async transform() {} },
-      permission: { async hook() {} },
-      session: {
-        async hook(name, cb) { hooks[`session.${name}`] = cb; },
-        async synthetic(payload) { syntheticCalls.push(payload); },
-      },
-      tool: {
-        async transform(fn) {
-          fn({
-            get: (id) => addedTools.get(id),
-            add: (t) => addedTools.set(t.id, t),
-            update: () => {},
-          });
-        },
-        async hook(name, cb) { hooks[`tool.${name}`] = cb; },
-      },
-    });
-    // Prompt hook ignores synthetic debug-guard messages
-    await hooks["session.prompt"]({
-      sessionID: "steer-1",
-      metadata: { source: "debug-guard" },
-      prompt: { id: "s1", text: "[debug-guard] synthetic" },
-    });
-    await hooks["session.prompt"]({
-      sessionID: "steer-1",
-      prompt: { id: "u1", text: "Fix the bug" },
-    });
-    await addedTools.get("progress").execute(
-      { goal: "Fix bug", focus: "Inspecting", steps: [{ title: "Step 1", status: "in_progress" }] },
-      { sessionID: "steer-1", directory: tmpState },
-    );
-    for (let i = 0; i < 10; i += 1) {
-      await hooks["tool.execute.after"]({
-        sessionID: "steer-1",
-        tool: "read",
-        input: { filePath: `file${i}.js` },
-        status: "completed",
-        result: { content: "ok" },
-      });
-    }
-    assert.equal(syntheticCalls.length, 1);
-    assert.equal(syntheticCalls[0].sessionID, "steer-1");
-    assert.equal(syntheticCalls[0].delivery, "steer");
-    assert.equal(syntheticCalls[0].resume, false);
-    assert.equal(syntheticCalls[0].metadata?.source, "debug-guard");
-    assert.match(syntheticCalls[0].text, /Progress checklist is out of date/);
-    if (typeof teardown === "function") teardown();
-  } finally {
-    if (prevStateDir === undefined) delete process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
-    else process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = prevStateDir;
-    fs.rmSync(tmpState, { recursive: true, force: true });
+test("evaluateShellPermission denies sleep >= 15s polling while allowing short sleeps", () => {
+  for (const cmd of [
+    "sleep 15",
+    "sleep 90; tail -20 /tmp/a.log",
+    "sleep 2m",
+    "nohup python3 app.py > /tmp/a.log 2>&1 & sleep 60",
+  ]) {
+    const res = evaluateShellPermission(cmd, { agent: "build" });
+    assert.equal(res.deny, true, `expected deny for: ${cmd}`);
+    assert.match(res.message, /sleep >= 15s/);
+  }
+  for (const cmd of [
+    "sleep 2",
+    "sleep 14",
+    "kill 99999 2>/dev/null; sleep 1; echo ok",
+  ]) {
+    assert.equal(evaluateShellPermission(cmd, { agent: "build" }).deny, false, `expected allow for: ${cmd}`);
   }
 });
 
-test("Hardening #2, #7, #8: outputSuppressed, fake declared checks, structured exitCode/timedOut, and passing feature cycles", () => {
-  assert.equal(outputSuppressed("pytest -q > /dev/null"), true);
-  assert.equal(outputSuppressed("pytest -q >> /tmp/out.log"), true);
-  assert.equal(outputSuppressed("pytest -q &> /tmp/out.log"), true);
-  assert.equal(outputSuppressed("pytest -q || true"), true);
-  assert.equal(outputSuppressed("pytest -q; exit 0"), true);
-  assert.equal(outputSuppressed("pytest -q | grep -q ok"), true);
-  assert.equal(outputSuppressed("pytest -q | tail -n0"), true);
-  assert.equal(outputSuppressed("pytest -q | head -0"), true);
-  assert.equal(outputSuppressed("pytest -q 2>&1"), false);
-  // Quoted > inside echo/grep must NOT trigger outputSuppressed
-  assert.equal(outputSuppressed('echo "a > b"'), false);
-
-  const tracker = createStuckTracker({ stopAttempts: 24, stopMode: "gate" });
-  tracker.recordProgress("chk-1", { action: "plan", milestones: ["Pass"], check: "pytest -q" });
-
-  // Fake/suppressed declared check must NOT reset attemptsSinceProgress or count as check pass (even if stdout says "5 passed")
-  tracker.recordToolAfter({ sessionID: "chk-1", tool: "edit", input: { filePath: "/repo/a.py" }, status: "completed", text: "ok" });
-  tracker.recordToolAfter({ sessionID: "chk-1", tool: "shell", input: { command: "echo pytest -q" }, status: "completed", text: "5 passed" });
-  assert.equal(tracker.getSessionState("chk-1").lastCheck, null);
-  for (const fakeCmd of ["pytest -q > /dev/null", "pytest -q || true", "pytest -q | tail -n0"]) {
-    tracker.recordToolAfter({ sessionID: "chk-1", tool: "edit", input: { filePath: "/repo/a.py" }, status: "completed", text: "ok" });
-    tracker.recordToolAfter({ sessionID: "chk-1", tool: "shell", input: { command: fakeCmd }, status: "completed", text: "5 passed" });
-  }
-  assert.equal(tracker.getSessionState("chk-1").attemptsSinceProgress, 3);
-
-  // Prefix cd/env declared check counts as genuine pass
-  tracker.recordToolAfter({ sessionID: "chk-1", tool: "edit", input: { filePath: "/repo/a.py" }, status: "completed", text: "ok" });
-  tracker.recordToolAfter({ sessionID: "chk-1", tool: "shell", input: { command: "cd /repo && ENV=1 pytest -q 2>&1" }, status: "completed", text: "5 passed" });
-  assert.equal(tracker.getSessionState("chk-1").lastCheck.passed, true);
-  assert.equal(tracker.getSessionState("chk-1").attemptsSinceProgress, 0);
-
-  // Structured timedOut / non-zero exitCode count as failures; passing test name containing "timed out" does NOT
-  tracker.recordToolAfter({ sessionID: "chk-1", tool: "shell", input: { command: "pytest -q" }, status: "completed", text: "✓ retries when request timed out (12ms)" });
-  assert.equal(tracker.getSessionState("chk-1").lastCheck.passed, true);
-  tracker.recordToolAfter({ sessionID: "chk-1", tool: "shell", input: { command: "pytest -q" }, status: "completed", text: "", timedOut: true });
-  assert.equal(tracker.getSessionState("chk-1").lastCheck.passed, false);
-  tracker.recordToolAfter({ sessionID: "chk-1", tool: "shell", input: { command: "pytest -q" }, status: "completed", text: "done", exitCode: 2 });
-  assert.equal(tracker.getSessionState("chk-1").lastCheck.passed, false);
-  assert.equal(tracker.getSessionState("chk-1").lastCheck.exitCode, 2);
-
-  // Long passing feature work (30 edit+test/build cycles including make/tsc with exitCode 0) never hits stopAttempts=24
-  for (let i = 0; i < 30; i += 1) {
-    tracker.recordToolAfter({ sessionID: "feat-1", tool: "edit", input: { filePath: `/repo/f${i}.ts` }, status: "completed", text: "ok" });
-    tracker.recordToolAfter({ sessionID: "feat-1", tool: "shell", input: { command: i % 2 === 0 ? "make" : "tsc -p ." }, status: "completed", text: "built ok", exitCode: 0 });
-  }
-  assert.equal(tracker.getSessionState("feat-1").attemptsSinceProgress, 0);
-  assert.equal(tracker.evaluateGatedEdit("feat-1", "edit", { filePath: "/repo/f0.ts" }).deny, false);
-});
-
-test("Hardening #2, #7, #8, #10: structured critic_verdict tool, parent rejection, /tmp bypasses, subagent/shell blocks, and 6/12/18/24 spacing", async () => {
-  const tracker = createStuckTracker({ maxGates: 4, stopAttempts: 24, stopMode: "gate", criticChildTtlMs: 100 });
-  const tripFile = (sid, file) => {
-    for (let i = 0; i < 6; i += 1) {
-      tracker.recordToolAfter({ sessionID: sid, tool: "edit", input: { filePath: file }, status: "completed", text: "ok" });
-      tracker.recordToolAfter({ sessionID: sid, tool: "shell", input: { command: "npm test" }, status: "completed", text: "FAIL" });
-    }
-  };
-
-  // Voluntary un-gated critic without critic_verdict does NOT lock
-  tracker.recordToolAfter({ sessionID: "cv-1", tool: "subagent", input: { agent: "critic", prompt: "review" }, status: "completed", text: "looks fine" });
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/a.ts" }).deny, false);
-
-  // Gate #1 (6 failed cycles)
-  tripFile("cv-1", "/repo/a.ts");
-  assert.equal(tracker.getSessionState("cv-1").gateCount, 1);
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/a.ts" }).deny, true);
-  // /tmp scratch edits are ALWAYS allowed even when gated
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "write", { filePath: "/tmp/probe.js" }).deny, false);
-  // Non-read-only subagents are blocked while gated; read-only allowed
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "task", { agent: "general", prompt: "edit" }).deny, true);
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "task", { agent: "critic", prompt: "check" }).deny, false);
-
-  // Parent session calling critic_verdict on itself is REJECTED and does NOT unlock gatedTargets
-  const selfAttempt = tracker.recordCriticVerdict({ sessionID: "cv-1", childID: "cv-1", agent: "build", verdict: "PASS" });
-  assert.equal(selfAttempt.accepted, false);
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/a.ts" }).deny, true);
-
-  // Gated critic finishing WITHOUT calling critic_verdict keeps gatedTargets locked
-  tracker.recordToolAfter({ sessionID: "cv-1", tool: "task", input: { agent: "critic", prompt: "verify" }, status: "completed", text: "VERDICT: PASS" });
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/a.ts" }).deny, true);
-
-  // Background critic launch ack does NOT unlock
-  tracker.linkCriticChild("cv-1", "child-1");
-  tracker.registerActiveCriticChild("cv-1", "child-1");
-  const bgAck = tracker.recordToolAfter({ sessionID: "cv-1", tool: "task", input: { agent: "critic", prompt: "verify" }, status: "completed", text: "launched", background: true, childID: "child-1" });
-  assert.equal(bgAck, null);
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/other.ts" }).deny, true);
-
-  // Background critic calls critic_verdict with REFUTED -> stays locked + stores nextCheck; second call on same child rejected
-  const v1 = tracker.recordCriticVerdict({ childID: "child-1", agent: "critic", verdict: "REFUTED", nextCheck: "node repro.js" });
-  assert.equal(v1.accepted, true);
-  const vDup = tracker.recordCriticVerdict({ childID: "child-1", agent: "critic", verdict: "PASS" });
-  assert.equal(vDup.accepted, false);
-  tracker.applyCriticVerdict("cv-1", "child-1");
-  assert.equal(tracker.getSessionState("cv-1").activeCriticCount, 0);
-  assert.equal(tracker.getSessionState("cv-1").lastCriticVerdict, "REFUTED");
-  assert.equal(tracker.getSessionState("cv-1").lastCriticNextCheck, "node repro.js");
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/a.ts" }).deny, true);
-  // Pending background critic nudge is delivered on next tool result
-  const bgFollowup = tracker.recordToolAfter({ sessionID: "cv-1", tool: "read", input: { filePath: "/repo/a.ts" }, status: "completed", text: "code" });
-  assert.match(bgFollowup, /REFUTED.*Required Next Check: node repro\.js/);
-
-  // Critic PASS via structured tool unlocks gatedTargets and resets breakerTripsByTarget, preserving gateCount=1
-  tracker.linkCriticChild("cv-1", "child-2");
-  tracker.recordCriticVerdict({ childID: "child-2", agent: "critic", verdict: "PASS" });
-  tracker.recordToolAfter({ sessionID: "cv-1", tool: "task", input: { agent: "critic", prompt: "verify" }, status: "completed", text: "done", childID: "child-2" });
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/a.ts" }).deny, false);
-  assert.equal(tracker.getSessionState("cv-1").gateCount, 1);
-
-  // Gate #2 (full 6 more cycles -> 12 total), #3 (18 total), #4 (24 total -> hard stop)
-  tripFile("cv-1", "/repo/a.ts");
-  assert.equal(tracker.getSessionState("cv-1").gateCount, 2);
-  assert.equal(tracker.getSessionState("cv-1").cleanRoomRequired, true);
-  // Injects Clean-Room + disproven source into ALL subagent kinds
-  const dispOut = tracker.recordProgress("cv-1", { action: "disproven", hypothesis: "wrong port", evidence: "lsof", source: "notes.md" });
-  assert.match(dispOut, /Retraction reminder/);
-  const inj = injectDirectivesIntoSubagentInput({ prompt: "scout" }, [], {
-    disproven: tracker.getDisprovenHypotheses("cv-1"),
-    cleanRoom: tracker.isCleanRoomRequired("cv-1"),
-  });
-  assert.equal(inj.injected, true);
-  assert.equal(inj.cleanRoomInjected, true);
-  assert.match(inj.prompt, /\[CLEAN-ROOM RESET/);
-  assert.match(inj.prompt, /\[source: notes\.md\]/);
-
-  tracker.linkCriticChild("cv-1", "child-3");
-  tracker.recordCriticVerdict({ childID: "child-3", agent: "critic", verdict: "PASS" });
-  tracker.recordToolAfter({ sessionID: "cv-1", tool: "task", input: { agent: "critic", prompt: "verify" }, status: "completed", text: "done", childID: "child-3" });
-  tripFile("cv-1", "/repo/a.ts");
-  assert.equal(tracker.getSessionState("cv-1").gateCount, 3);
-  tracker.linkCriticChild("cv-1", "child-4");
-  tracker.recordCriticVerdict({ childID: "child-4", agent: "critic", verdict: "PASS" });
-  tracker.recordToolAfter({ sessionID: "cv-1", tool: "task", input: { agent: "critic", prompt: "verify" }, status: "completed", text: "done", childID: "child-4" });
-  tripFile("cv-1", "/repo/a.ts");
-  assert.equal(tracker.getSessionState("cv-1").gateCount, 4);
-
-  // Hard stop at Gate #4: blocks workspace edits & mutating shell, allows /tmp writes
-  const hardDeny = tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/a.ts" });
-  assert.equal(hardDeny.deny, true);
-  assert.match(hardDeny.message, /Escalation Handoff/);
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "shell", { command: "sed -i '' 's/a/b/' /repo/a.ts" }).deny, true);
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "write", { filePath: "/tmp/diag.js" }).deny, false);
-
-  // Real user prompt resets hard stop & gateCount
-  tracker.onUserPrompt("cv-1", "Try checking config.json instead");
-  assert.equal(tracker.getSessionState("cv-1").gateCount, 0);
-  assert.equal(tracker.evaluateGatedEdit("cv-1", "edit", { filePath: "/repo/a.ts" }).deny, false);
-
-  // Structured exitCode:1 preserves exact 6/12/18/24 breaker cadence (no early errOrEmptyCount shift)
-  const spTracker = createStuckTracker({ maxGates: 4, stopAttempts: 24, stopMode: "gate" });
-  const tripExit1 = (file) => {
-    for (let i = 0; i < 6; i += 1) {
-      spTracker.recordToolAfter({ sessionID: "sp-1", tool: "edit", input: { filePath: file }, status: "completed", text: "ok" });
-      spTracker.recordToolAfter({ sessionID: "sp-1", tool: "shell", input: { command: "make test" }, status: "completed", text: "build error", exitCode: 1 });
-    }
-  };
-  tripExit1("/repo/m.c");
-  assert.equal(spTracker.getSessionState("sp-1").gateCount, 1);
-  spTracker.recordProgress("sp-1", { action: "disproven", hypothesis: "h1", evidence: "e1" });
-  tripExit1("/repo/m.c");
-  assert.equal(spTracker.getSessionState("sp-1").gateCount, 2);
-  spTracker.recordToolAfter({ sessionID: "sp-1", tool: "task", input: { agent: "analyst", prompt: "inspect" }, status: "completed", text: "done" });
-  spTracker.recordProgress("sp-1", { action: "disproven", hypothesis: "h2", evidence: "e2" });
-  tripExit1("/repo/m.c");
-  assert.equal(spTracker.getSessionState("sp-1").gateCount, 3);
-  spTracker.recordToolAfter({ sessionID: "sp-1", tool: "task", input: { agent: "analyst", prompt: "inspect" }, status: "completed", text: "done" });
-  spTracker.recordProgress("sp-1", { action: "disproven", hypothesis: "h3", evidence: "e3" });
-  tripExit1("/repo/m.c");
-  assert.equal(spTracker.getSessionState("sp-1").gateCount, 4);
-});
-
-test("Hardening #2: ledger persistence across restart, synthetic prompt skip, and background critic context hook", async () => {
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "debug-guard-hardening-"));
-  const prevStateDir = process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
-  process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = tmpState;
-  try {
-    const ledgerDir = path.join(tmpState, "ledgers");
-    const t1 = createStuckTracker({ ledgerDir, maxGates: 4, stopAttempts: 24, stopMode: "gate" });
-    for (let i = 0; i < 6; i += 1) {
-      t1.recordToolAfter({ sessionID: "pers-1", tool: "edit", input: { filePath: "/repo/x.ts" }, status: "completed", text: "ok" });
-      t1.recordToolAfter({ sessionID: "pers-1", tool: "shell", input: { command: "npm test" }, status: "completed", text: "FAIL" });
-    }
-    t1.recordProgress("pers-1", { action: "disproven", hypothesis: "bad cache", evidence: "miss", source: "PLAN.md" });
-    // Simulate restart with fresh tracker instance
-    const t2 = createStuckTracker({ ledgerDir, maxGates: 4, stopAttempts: 24, stopMode: "gate" });
-    const st2 = t2.getSessionState("pers-1");
-    assert.equal(st2.gateCount, 1);
-    assert.equal(st2.disproven[0].source, "PLAN.md");
-    assert.match(t2.getCompactionLedgerSection("pers-1"), /\[source: PLAN\.md\]/);
-
-    // Plugin hooks: synthetic prompt does not reset; context hook applies background critic verdict and clears aborted critic
-    const hooks = {};
-    const teardown = await plugin.setup({
-      directory: tmpState,
-      options: { stateDir: tmpState },
-      session: {
-        async hook(name, cb) { hooks[`session.${name}`] = cb; },
-        async context() { return []; },
-        async synthetic() {},
-      },
-      permission: {
-        async hook() {},
-      },
-      tool: {
-        async transform() {},
-        async hook(name, cb) { hooks[`tool.${name}`] = cb; },
-      },
-    });
-    await hooks["session.prompt"]({ sessionID: "hook-1", prompt: { id: "u1", text: "Fix bug" } });
-    // Background critic launch
-    await hooks["tool.execute.after"]({
-      sessionID: "hook-1",
-      tool: "task",
-      input: { agent: "critic", prompt: "check" },
-      status: "completed",
-      result: { metadata: { status: "running", sessionID: "child-bg-1" }, content: "running" },
-    });
-    // Workspace edit blocked while child-bg-1 active
-    assert.throws(
-      () => hooks["tool.execute.before"]({ sessionID: "hook-1", tool: "edit", input: { filePath: "/repo/app.ts" } }),
-      /critic review is still running/,
-    );
-    // Aborted child clears activeCriticChildren
-    await hooks["session.context"]({
-      sessionID: "hook-1",
-      messages: [{ metadata: { source: "subagent", childID: "child-bg-1", state: "aborted" } }],
-    });
-    await hooks["tool.execute.before"]({ sessionID: "hook-1", tool: "edit", input: { filePath: "/repo/app.ts" } });
-    // Synthetic prompt with metadata.synthetic=true is ignored
-    await hooks["session.prompt"]({
-      sessionID: "hook-1",
-      metadata: { synthetic: true },
-      prompt: { id: "syn-1", text: "watchdog" },
-    });
-
-    // Structured metadata.exit from OpenCode shell tool feeds recordToolAfter failure detection
-    await hooks["session.prompt"]({ sessionID: "hook-exit", prompt: { id: "u-exit", text: "Run check" } });
-    await hooks["tool.execute.after"]({
-      sessionID: "hook-exit",
+test("isNonCheckShell excludes log tails, ps polls, git reads, and ast.parse from lastCheck and attempts", () => {
+  const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
+  tracker.recordToolAfter({ sessionID: "nc-1", tool: "edit", input: { filePath: "/repo/progression.py" }, status: "completed", text: "ok" });
+  for (const cmd of [
+    "tail -6 /tmp/prog.log; ps -p 95033 >/dev/null && echo WRAPPER-RUNNING || echo WRAPPER-DONE",
+    ".venv/bin/python -c \"import ast; ast.parse(open('progression.py').read())\" && echo SYNTAX-OK",
+    "git -C /repo diff --stat",
+  ]) {
+    assert.equal(isNonCheckShell(cmd), true, `expected non-check: ${cmd}`);
+    tracker.recordToolAfter({
+      sessionID: "nc-1",
       tool: "shell",
-      input: { command: "pytest -q" },
+      input: { command: cmd },
       status: "completed",
-      result: { metadata: { exit: 1 }, content: "quiet exit" },
+      text: "run failed earlier",
     });
-    const exitLedgerPath = path.join(tmpState, "ledger", "hook-exit.json");
-    const exitLedger = JSON.parse(fs.readFileSync(exitLedgerPath, "utf8"));
-    assert.equal(exitLedger.lastCheck?.passed, false);
-    assert.equal(exitLedger.lastCheck?.exitCode, 1);
-
-    if (typeof teardown === "function") teardown();
-  } finally {
-    if (prevStateDir === undefined) delete process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
-    else process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = prevStateDir;
-    fs.rmSync(tmpState, { recursive: true, force: true });
   }
+  assert.equal(tracker.getSessionState("nc-1").lastCheck, null);
+  assert.equal(tracker.getSessionState("nc-1").attemptsSinceProgress, 0);
 });
 
-test("cd-prefixed inspect shell, analyst serial_turn_tip, and sleep_poll_tip behave cleanly", () => {
-  assert.equal(isPlainFileInspectShell("cd /tmp && sed -n '20815,20935p' dbr-game.js"), true);
-  assert.equal(isPlainFileInspectShell("cd /tmp"), false);
+test("/tmp probe 2x 3-strikes gates __tmp_helper__ and 6 cross-file check failures gate __session__", () => {
+  const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
 
-  const events = [];
-  const t = createStuckTracker({
-    serialTurns: 3,
-    onEvent: (type, detail) => events.push({ type, ...detail }),
-  });
-
-  // cd + sed with failure-like source text is NOT recorded as a failed check
-  t.recordToolAfter({
-    sessionID: "inspect-1",
-    tool: "shell",
-    input: { command: "cd /tmp && sed -n '1,10p' dbr-game.js" },
-    status: "completed",
-    text: "function onFail() { throw new Error('FAIL'); }",
-  });
-  assert.equal(t.getSessionState("inspect-1").lastCheck, null);
-
-  // serial_turn_tip fires on read-only analyst shell probes
-  for (let i = 0; i < 3; i += 1) {
-    t.onTurnBoundary("ana-1");
-    const note = t.recordToolAfter({
-      sessionID: "ana-1",
-      agent: "analyst",
-      tool: "shell",
-      input: { command: `python3 -c 'print(${i})'` },
-      status: "completed",
-      text: String(i),
-    });
-    if (i === 2) assert.match(note, /consecutive single-call read-only turns/);
-  }
-  assert.equal(events.filter((e) => e.type === "serial_turn_tip").length, 1);
-
-  // sleep_poll_tip skips short sleep and fires once on >=15s polling sleep
-  const shortSleep = t.recordToolAfter({
-    sessionID: "sleep-1",
-    tool: "shell",
-    input: { command: "sleep 2; echo ok" },
-    status: "completed",
-    text: "ok",
-  });
-  assert.equal(shortSleep, null);
-
-  const longSleep1 = t.recordToolAfter({
-    sessionID: "sleep-1",
-    tool: "shell",
-    input: { command: "sleep 45; tail -5 /tmp/run.log" },
-    status: "completed",
-    text: "tail output",
-  });
-  assert.match(longSleep1, /avoid `sleep 45`/);
-
-  const longSleep2 = t.recordToolAfter({
-    sessionID: "sleep-1",
-    tool: "shell",
-    input: { command: "sleep 30; tail -5 /tmp/run.log" },
-    status: "completed",
-    text: "tail output",
-  });
-  assert.equal(longSleep2, null);
-  assert.equal(events.filter((e) => e.type === "sleep_poll_tip").length, 1);
-});
-
-test("ast.parse non-exec exclusion, background shell completion tracking, and noop execute wait tip", async () => {
-  const events = [];
-  const t = createStuckTracker({
-    onEvent: (type, detail) => events.push({ type, ...detail }),
-  });
-
-  // Fail once to bump attemptsSinceProgress = 1, then run ast.parse — must NOT reset attemptsSinceProgress or count as check_pass
-  t.recordToolAfter({ sessionID: "ast-1", tool: "edit", input: { filePath: "/repo/app.py" }, status: "completed", text: "ok" });
-  t.recordToolAfter({ sessionID: "ast-1", tool: "shell", input: { command: "python3 app.py" }, status: "completed", exitCode: 1, text: "error" });
-  assert.equal(t.getSessionState("ast-1").attemptsSinceProgress, 1);
-
-  t.recordToolAfter({ sessionID: "ast-1", tool: "edit", input: { filePath: "/repo/app.py" }, status: "completed", text: "ok" });
-  t.recordToolAfter({
-    sessionID: "ast-1",
-    tool: "shell",
-    input: { command: '.venv/bin/python -c "import ast; ast.parse(open(\'app.py\').read()); print(\'OK\')"' },
-    status: "completed",
-    exitCode: 0,
-    text: "OK",
-  });
-  const stAst = t.getSessionState("ast-1");
-  assert.equal(stAst.attemptsSinceProgress, 1);
-  assert.equal(stAst.lastCheck?.passed, false);
-
-  // Plugin hooks: background shell failure in context + noop execute wait tip
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "debug-guard-bgshell-"));
-  const prevStateDir = process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
-  process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = tmpState;
-  try {
-    const { default: plugin } = await import(`./index.mjs?bgs=${Date.now()}`);
-    const hooks = {};
-    const contextMsgs = [];
-    const teardown = await plugin.setup({
-      directory: tmpState,
-      options: { stateDir: tmpState },
-      session: {
-        async hook(name, cb) { hooks[`session.${name}`] = cb; },
-        async context() { return contextMsgs; },
-        async synthetic() {},
-      },
-      permission: { async hook() {} },
-      tool: {
-        async transform() {},
-        async hook(name, cb) { hooks[`tool.${name}`] = cb; },
-      },
-    });
-
-    await hooks["session.prompt"]({ sessionID: "bg-1", prompt: { id: "u1", text: "Fix app" } });
-    await hooks["tool.execute.after"]({
-      sessionID: "bg-1",
-      tool: "edit",
-      input: { filePath: "/repo/prog.py" },
-      status: "completed",
-      result: { content: "ok" },
-    });
-    // Launch background shell (running)
-    await hooks["tool.execute.after"]({
-      sessionID: "bg-1",
-      tool: "shell",
-      input: { command: "python3 prog.py > /tmp/p.log 2>&1" },
-      status: "completed",
-      result: { metadata: { status: "running", shellID: "sh_bg_1" }, content: "started" },
-    });
-
-    // Calling execute with 0 toolCalls while background shell runs triggers noop_execute_wait_tip
-    const noopEvt = {
-      sessionID: "bg-1",
-      tool: "execute",
-      input: { code: 'return "waiting"' },
-      status: "completed",
-      result: { metadata: { toolCalls: [] }, content: "waiting" },
-    };
-    await hooks["tool.execute.after"](noopEvt);
-    assert.match(noopEvt.result.content, /Do not call `execute` with zero tool calls/);
-
-    // Context delivers completed background shell with non-zero exit
-    contextMsgs.push({
-      metadata: { source: "shell", shellID: "sh_bg_1", state: "completed", exit: 1 },
-      text: "EXIT=1",
-    });
-    await hooks["session.context"]({ sessionID: "bg-1", messages: contextMsgs });
-    const bgLedger1 = JSON.parse(fs.readFileSync(path.join(tmpState, "ledger", "bg-1.json"), "utf8"));
-    assert.equal(bgLedger1.lastCheck?.passed, false);
-    assert.equal(bgLedger1.lastCheck?.exitCode, 1);
-    assert.equal(bgLedger1.attemptsSinceProgress, 1);
-
-    // Re-running context is idempotent
-    await hooks["session.context"]({ sessionID: "bg-1", messages: contextMsgs });
-    const bgLedger2 = JSON.parse(fs.readFileSync(path.join(tmpState, "ledger", "bg-1.json"), "utf8"));
-    assert.equal(bgLedger2.attemptsSinceProgress, 1);
-
-    // Once background shell is finished, noop execute no longer triggers tip
-    const afterDoneEvt = {
-      sessionID: "bg-1",
-      tool: "execute",
-      input: { code: 'return "idle"' },
-      status: "completed",
-      result: { metadata: { toolCalls: [] }, content: "idle" },
-    };
-    await hooks["tool.execute.after"](afterDoneEvt);
-    assert.equal(afterDoneEvt.result.content, "idle");
-
-    if (typeof teardown === "function") teardown();
-  } finally {
-    if (prevStateDir === undefined) delete process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
-    else process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = prevStateDir;
-    fs.rmSync(tmpState, { recursive: true, force: true });
-  }
-});
-
-test("Gap 1-3: cross-file failure streak (6/10/12), progress(reached) fresh-pass guard, chained sleep>=60 deny, stale bg edit tip, and memory_churn_tip", async () => {
-  const events = [];
-  const t = createStuckTracker({
-    gateMode: "soft",
-    maxGates: 4,
-    onEvent: (type, detail) => events.push({ type, ...detail }),
-  });
-
-  // 1. /tmp probes never increment consecutiveFailedChecks
+  // 6 edit -> erroring run cycles on /tmp probes gate further /tmp edits
   for (let i = 0; i < 6; i += 1) {
-    t.recordToolAfter({ sessionID: "cf-1", tool: "write", input: { filePath: `/tmp/p${i}.py` }, status: "completed", text: "ok" });
-    t.recordToolAfter({ sessionID: "cf-1", tool: "shell", input: { command: `python3 /tmp/p${i}.py` }, status: "completed", exitCode: 1, text: "FAIL" });
+    tracker.recordToolAfter({ sessionID: "tmp-1", tool: "write", input: { filePath: `/tmp/probe_${i}.py` }, status: "completed", text: "ok" });
+    tracker.recordToolAfter({ sessionID: "tmp-1", tool: "shell", input: { command: `python3 /tmp/probe_${i}.py` }, status: "error", errorMessage: "Exit code: 1", text: "" });
   }
-  assert.equal(t.getSessionState("cf-1").consecutiveFailedChecks, 0);
+  assert.equal(tracker.evaluateGatedEdit("tmp-1", "write", { filePath: "/tmp/probe_next.py" }).deny, true);
+  tracker.recordToolAfter({ sessionID: "tmp-1", tool: "subagent", input: { agent: "critic", prompt: "audit" }, status: "completed", text: "INCOMPLETE" });
+  assert.equal(tracker.evaluateGatedEdit("tmp-1", "write", { filePath: "/tmp/probe_next.py" }).deny, false);
 
-  // Rotating failed workspace edits across distinct probe files: 6 -> streak tip, 10 -> cleanRoomRequired, 12 -> soft-gate
-  for (let i = 0; i < 12; i += 1) {
-    const f = `/repo/probe_${i}.py`;
-    t.recordToolAfter({ sessionID: "cf-1", tool: "write", input: { filePath: f }, status: "completed", text: "ok" });
-    const note = t.recordToolAfter({
-      sessionID: "cf-1",
-      tool: "shell",
-      input: { command: `python3 ${f}` },
-      status: "completed",
-      exitCode: 1,
-      text: "FAIL",
-    });
-    if (i === 5) assert.match(note, /6 consecutive failed checks across edits/);
-    if (i === 9) assert.equal(t.getSessionState("cf-1").cleanRoomRequired, true);
-    if (i === 11) {
-      assert.match(note, /12 consecutive failed workspace checks across edits — gated "probe_11\.py"/);
-      assert.equal(t.evaluateGatedEdit("cf-1", "edit", { filePath: "/repo/probe_11.py" }).deny, true);
-    }
+  // 6 consecutive failures across different workspace files arm __session__ gate (read-only shell cannot bypass)
+  for (let i = 0; i < 6; i += 1) {
+    tracker.recordToolAfter({ sessionID: "xf-1", tool: "edit", input: { filePath: `/repo/f${i}.py` }, status: "completed", text: "ok" });
+    const note = tracker.recordToolAfter({ sessionID: "xf-1", tool: "shell", input: { command: "pytest -q" }, status: "completed", text: "FAIL" });
+    if (i === 5) assert.match(note, /Session edits are temporarily gated/);
   }
+  assert.equal(tracker.evaluateGatedEdit("xf-1", "edit", { filePath: "/repo/other.py" }).deny, true);
+  assert.equal(tracker.evaluateGatedEdit("xf-1", "write", { filePath: "/tmp/probe.py" }).deny, true);
+  tracker.recordToolAfter({ sessionID: "xf-1", tool: "shell", input: { command: "tail -20 /tmp/out.log" }, status: "completed", text: "ok" });
+  assert.equal(tracker.evaluateGatedEdit("xf-1", "edit", { filePath: "/repo/other.py" }).deny, true);
+  tracker.recordProgress("xf-1", { action: "disproven", hypothesis: "bad key", evidence: "probe.py:12" });
+  assert.equal(tracker.evaluateGatedEdit("xf-1", "edit", { filePath: "/repo/other.py" }).deny, false);
+});
 
-  // 2. progress(reached) without a fresh passing check records milestone but does NOT clear gatedTargets or fixCycles
-  t.recordToolAfter({ sessionID: "cf-1", tool: "edit", input: { filePath: "/repo/other.py" }, status: "completed", text: "ok" });
-  t.recordToolAfter({ sessionID: "cf-1", tool: "shell", input: { command: "python3 /repo/other.py" }, status: "completed", exitCode: 1, text: "FAIL" });
-  t.recordProgress("cf-1", { action: "reached", milestone: "Partial checkpoint", evidence: "partial" });
-  assert.equal(t.evaluateGatedEdit("cf-1", "edit", { filePath: "/repo/probe_11.py" }).deny, true);
-  assert.equal(t.getSessionState("cf-1").consecutiveFailedChecks, 1);
-
-  // With a fresh passing check, progress(reached) resets gates and consecutiveFailedChecks
-  t.recordToolAfter({ sessionID: "cf-1", tool: "shell", input: { command: "pytest -q" }, status: "completed", exitCode: 0, text: "ok" });
-  assert.equal(t.getSessionState("cf-1").consecutiveFailedChecks, 0);
-  t.recordProgress("cf-1", { action: "reached", milestone: "Verified pass", evidence: "pytest passed" });
-  assert.equal(t.evaluateGatedEdit("cf-1", "edit", { filePath: "/repo/probe_11.py" }).deny, false);
-
-  // 3. Chained sleep >= 60 is denied; short/standalone allowed; cooldown sleep_poll_tip on 15-59s
-  assert.equal(evaluateShellPermission("sleep 120 && grep foo /tmp/log").deny, true);
-  assert.equal(evaluateShellPermission("sleep 60; tail -5 /tmp/log").deny, true);
-  assert.equal(evaluateShellPermission("sleep 5 && echo ok").deny, false);
-  assert.equal(evaluateShellPermission("sleep 60").deny, false);
-  assert.equal(evaluateShellPermission("sleep 45; tail -5 /tmp/log").deny, false);
-
-  const s1 = t.recordToolAfter({ sessionID: "sl-1", tool: "shell", input: { command: "sleep 45; tail -5 /tmp/log" }, status: "completed", text: "x" });
-  assert.match(s1, /avoid `sleep 45`/);
-  for (let k = 0; k < 4; k += 1) {
-    t.recordToolAfter({ sessionID: "sl-1", tool: "read", input: { filePath: `/repo/f${k}.py` }, status: "completed", text: "x" });
-  }
-  const s2 = t.recordToolAfter({ sessionID: "sl-1", tool: "shell", input: { command: "sleep 30; tail -5 /tmp/log" }, status: "completed", text: "x" });
-  assert.match(s2, /avoid `sleep 30`/);
-
-  // 4. Stale background-script edit tip fires once per active background shell
-  t.registerBackgroundShell("bg-edit", "sh_prog_1", ".venv/bin/python -u progression.py > /tmp/p.log 2>&1");
-  const stale1 = t.recordToolAfter({
-    sessionID: "bg-edit",
-    tool: "edit",
-    input: { filePath: "/repo/progression.py" },
-    status: "completed",
-    text: "ok",
-  });
-  assert.match(stale1, /background shell running it \(sh_prog_1\) is still active/);
-  const stale2 = t.recordToolAfter({
-    sessionID: "bg-edit",
-    tool: "edit",
-    input: { filePath: "/repo/progression.py" },
-    status: "completed",
-    text: "ok",
-  });
-  assert.equal(stale2, null);
-
-  // 5. memory_churn_tip fires once at memoryAddCount === 6 + index.mjs enriches memory tool idempotently
-  for (let m = 1; m <= 7; m += 1) {
-    const out = t.recordToolAfter({
-      sessionID: "mem-1",
-      tool: "memory",
-      input: { mode: "add", content: `fact ${m}` },
-      status: "completed",
-      text: "saved",
-    });
-    if (m === 6) assert.match(out, /reserve `memory\(\{ mode: "add" \}\)` for durable verified facts/);
-    else assert.equal(out, null);
-  }
-
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "debug-guard-memdesc-"));
-  const prevStateDir = process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
-  process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = tmpState;
-  try {
-    const { default: plugin } = await import(`./index.mjs?mem=${Date.now()}`);
-    const memTool = { id: "memory", description: "Store project knowledge." };
-    const subTool = { id: "subagent", description: "Spawn subagent." };
-    const teardown = await plugin.setup({
-      directory: tmpState,
-      options: { stateDir: tmpState },
-      session: { async hook() {}, async context() { return []; }, async synthetic() {} },
-      permission: { async hook() {} },
-      tool: {
-        async transform(fn) {
-          fn({
-            get: (id) => (id === "memory" ? memTool : id === "subagent" ? subTool : undefined),
-            add: () => {},
-            update: (id, updater) => {
-              if (id === "memory") updater(memTool);
-              if (id === "subagent") updater(subTool);
-            },
-          });
-          // Second pass checks idempotency
-          fn({
-            get: () => memTool,
-            add: () => {},
-            update: (id, updater) => {
-              if (id === "memory") updater(memTool);
-            },
-          });
-        },
-        async hook() {},
+test("committed compactions ignore speculative hook, running/failed markers, dedup across reload, and migrate safely", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dbg-compact-"));
+  const ledgerDir = path.join(tmpDir, "ledger");
+  const directivesDir = path.join(tmpDir, "directives");
+  const hooks = Object.create(null);
+  let rpcImpl = null;
+  const teardown = await plugin.setup({
+    options: { ledgerDir, directivesDir },
+    skill: { async transform() {} },
+    permission: { async hook() {} },
+    session: {
+      async hook(name, fn) {
+        hooks[`session.${name}`] = fn;
       },
+    },
+    tool: { async transform() {}, async hook() {} },
+    rpc: {
+      async register(_c, impl) {
+        rpcImpl = impl;
+      },
+    },
+  });
+
+  try {
+    // Speculative background pre-compaction prompt hooks must not record compaction events.
+    hooks["session.compaction"]({ sessionID: "cmp-s1", system: [] });
+    hooks["session.compaction"]({ sessionID: "cmp-s1", system: [] });
+    let state = await rpcImpl.getSessionState({ sessionID: "cmp-s1" });
+    assert.equal(state.compactionCount, 0);
+    assert.equal(state.hasActivity, false);
+    assert.equal(state.evolution.some((e) => e.kind === "compaction"), false);
+
+    // Running or failed compaction markers must also be ignored.
+    await hooks["session.context"]({
+      sessionID: "cmp-s1",
+      messages: [
+        { id: "c-run", type: "compaction", status: "running", summary: "" },
+        { id: "c-fail", type: "compaction", status: "failed", summary: "err" },
+      ],
     });
-    const matches = memTool.description.match(/Do NOT save transient in-flight test\/job status/g) ?? [];
-    assert.equal(matches.length, 1);
-    if (typeof teardown === "function") teardown();
+    state = await rpcImpl.getSessionState({ sessionID: "cmp-s1" });
+    assert.equal(state.compactionCount, 0);
+    assert.equal(state.hasActivity, false);
+
+    // Completed compaction message records once and deduplicates across repeats and reloads.
+    await hooks["session.context"]({
+      sessionID: "cmp-s1",
+      messages: [{ id: "c-real-1", type: "compaction", status: "completed", summary: "done" }],
+    });
+    await hooks["session.context"]({
+      sessionID: "cmp-s1",
+      messages: [{ id: "c-real-1", type: "compaction", status: "completed", summary: "done" }],
+    });
+    state = await rpcImpl.getSessionState({ sessionID: "cmp-s1" });
+    assert.equal(state.compactionCount, 1);
+    assert.equal(state.evolution.filter((e) => e.kind === "compaction").length, 1);
+
+    const reloaded = createStuckTracker({ ledgerDir, directivesDir });
+    reloaded.syncDirectivesFromMessages("cmp-s1", [
+      { id: "c-real-1", type: "compaction", status: "completed", summary: "done" },
+    ]);
+    assert.equal(reloaded.getSessionState("cmp-s1").compactionCount, 1);
+    reloaded.syncDirectivesFromMessages("cmp-s1", [
+      { id: "c-real-1", type: "compaction", status: "completed", summary: "done" },
+      { id: "c-real-2", type: "compaction", status: "completed", summary: "done 2" },
+    ]);
+    assert.equal(reloaded.getSessionState("cmp-s1").compactionCount, 2);
+
+    // Legacy pre-fix ledger (compactionCount > 0 without seenCompactionIds) absorbs first committed marker without double-counting.
+    fs.writeFileSync(
+      path.join(ledgerDir, "cmp-legacy.json"),
+      JSON.stringify({ compactionCount: 1, hasActivity: true, evolution: [] }),
+    );
+    const migTracker = createStuckTracker({ ledgerDir, directivesDir });
+    migTracker.syncDirectivesFromMessages("cmp-legacy", [
+      { id: "c-legacy", type: "compaction", status: "completed", summary: "legacy" },
+    ]);
+    assert.equal(migTracker.getSessionState("cmp-legacy").compactionCount, 1);
+    migTracker.syncDirectivesFromMessages("cmp-legacy", [
+      { id: "c-legacy", type: "compaction", status: "completed", summary: "legacy" },
+      { id: "c-new", type: "compaction", status: "completed", summary: "new" },
+    ]);
+    assert.equal(migTracker.getSessionState("cmp-legacy").compactionCount, 2);
   } finally {
-    if (prevStateDir === undefined) delete process.env.OPENCODE_DEBUG_GUARD_STATE_DIR;
-    else process.env.OPENCODE_DEBUG_GUARD_STATE_DIR = prevStateDir;
-    fs.rmSync(tmpState, { recursive: true, force: true });
+    if (typeof teardown === "function") teardown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("stale checklist nudges model, while-sleep polling is denied, and edit timeline avoids internal sentinels", () => {
+  // 1. While/until sleep polling loops are denied while bounded for-retry loops remain allowed
+  for (const badCmd of [
+    "timeout 480 bash -c 'while ! grep -q \"DONE\" /tmp/p.log; do sleep 5; done'",
+    "while kill -0 123; do sleep 2; done",
+  ]) {
+    const res = evaluateShellPermission(badCmd, { agent: "build" });
+    assert.equal(res.deny, true, `expected deny for: ${badCmd}`);
+    assert.match(res.message, /while\/until sleep loop/i);
+  }
+  const allowedRetry = evaluateShellPermission(
+    "for i in $(seq 1 5); do timeout 300 .venv/bin/python -u progression.py > log 2>&1; grep -q OK log && break; sleep 5; done",
+    { agent: "build" },
+  );
+  assert.equal(allowedRetry.deny, false);
+
+  // 2. Stale checklist nudges at 10 and 30 tools, resets on recordProgress
+  const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
+  tracker.recordProgress("stale-nudge", {
+    goal: "Fix mission loop",
+    focus: "Debugging",
+    steps: [{ title: "Prove M6 R0x87", status: "in_progress" }],
+  });
+  for (let i = 0; i < 9; i += 1) {
+    const n = tracker.recordToolAfter({
+      sessionID: "stale-nudge",
+      tool: "read",
+      input: { filePath: "a.py", offset: i * 50 },
+      status: "completed",
+      text: "ok",
+    });
+    assert.equal(n, null);
+  }
+  const nudge10 = tracker.recordToolAfter({
+    sessionID: "stale-nudge",
+    tool: "read",
+    input: { filePath: "a.py", offset: 450 },
+    status: "completed",
+    text: "ok",
+  });
+  assert.match(nudge10, /Progress checklist is stale \(10 tools/);
+  assert.match(nudge10, /Prove M6 R0x87/);
+  assert.match(nudge10, /progress\(\{ focus, steps \}\)/);
+
+  let nudge30 = null;
+  for (let i = 10; i < 30; i += 1) {
+    const n = tracker.recordToolAfter({
+      sessionID: "stale-nudge",
+      tool: "read",
+      input: { filePath: "a.py", offset: i * 50 },
+      status: "completed",
+      text: "ok",
+    });
+    if (i === 29) nudge30 = n;
+  }
+  assert.match(nudge30, /Progress checklist is stale \(30 tools/);
+
+  tracker.recordProgress("stale-nudge", { focus: "Refreshed" });
+  assert.equal(tracker.getSessionState("stale-nudge").toolsSinceProgress, 0);
+
+  // 3. Edit evolution logs actual basename for /tmp writes and skips __system__ shell mutations
+  tracker.recordToolAfter({
+    sessionID: "evo-clean",
+    tool: "write",
+    input: { filePath: "/tmp/probe6.py" },
+    status: "completed",
+    text: "ok",
+  });
+  tracker.recordToolAfter({
+    sessionID: "evo-clean",
+    tool: "shell",
+    input: { command: "sed 's/a/b/' /tmp/in.txt > /tmp/out.txt" },
+    status: "completed",
+    text: "ok",
+  });
+  const evs = tracker.getSessionState("evo-clean").evolution;
+  assert.equal(evs.some((e) => e.summary === "Edited probe6.py"), true);
+  assert.equal(evs.some((e) => e.summary.includes("__tmp_helper__") || e.summary.includes("__system__")), false);
+});
+
+test("self-recovery gates zero-progress /tmp probes at 6 attempts, unlocks via analyst/disproven, and blocks nohup on /tmp probes", () => {
+  // 1. Six exit-0 /tmp probe edit->run cycles gate further /tmp writes while keeping workspace edits allowed
+  const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
+  let gateNote = null;
+  for (let i = 0; i < 6; i += 1) {
+    tracker.recordToolAfter({
+      sessionID: "sr-1",
+      tool: "write",
+      input: { filePath: `/tmp/probe_${i}.py` },
+      status: "completed",
+      text: "ok",
+    });
+    const note = tracker.recordToolAfter({
+      sessionID: "sr-1",
+      tool: "shell",
+      input: { command: `python3 /tmp/probe_${i}.py` },
+      status: "completed",
+      text: "done",
+    });
+    if (i === 5) gateNote = note;
+  }
+  assert.match(gateNote, /Temporarily gated \/tmp probe scripts after 6 edit-run cycles/);
+  assert.equal(tracker.evaluateGatedEdit("sr-1", "write", { filePath: "/tmp/probe_7.py" }).deny, true);
+  assert.equal(tracker.evaluateGatedEdit("sr-1", "edit", { filePath: "/repo/app.py" }).deny, false);
+
+  // 2. Spawning analyst unlocks /tmp writes and resets counter (5 more cycles stay unlocked)
+  tracker.recordToolAfter({
+    sessionID: "sr-1",
+    tool: "subagent",
+    input: { agent: "analyst", prompt: "inspect frame1.js" },
+    status: "completed",
+    text: "Root cause found",
+  });
+  assert.equal(tracker.evaluateGatedEdit("sr-1", "write", { filePath: "/tmp/probe_7.py" }).deny, false);
+  for (let i = 0; i < 5; i += 1) {
+    tracker.recordToolAfter({ sessionID: "sr-1", tool: "edit", input: { filePath: "/tmp/probe_7.py" }, status: "completed", text: "ok" });
+    tracker.recordToolAfter({ sessionID: "sr-1", tool: "shell", input: { command: "python3 /tmp/probe_7.py" }, status: "completed", text: "ok" });
+  }
+  assert.equal(tracker.evaluateGatedEdit("sr-1", "write", { filePath: "/tmp/probe_8.py" }).deny, false);
+  tracker.recordToolAfter({ sessionID: "sr-1", tool: "edit", input: { filePath: "/tmp/probe_7.py" }, status: "completed", text: "ok" });
+  tracker.recordToolAfter({ sessionID: "sr-1", tool: "shell", input: { command: "python3 /tmp/probe_7.py" }, status: "completed", text: "ok" });
+  assert.equal(tracker.evaluateGatedEdit("sr-1", "write", { filePath: "/tmp/probe_8.py" }).deny, true);
+
+  // 3. Logging progress({ action: "disproven" }) also unlocks and resets /tmp probe counter
+  tracker.recordProgress("sr-1", { action: "disproven", hypothesis: "S0x3f brute force", evidence: "probe8.log" });
+  assert.equal(tracker.evaluateGatedEdit("sr-1", "write", { filePath: "/tmp/probe_8.py" }).deny, false);
+
+  // 4. Denies nohup & >180s timeouts on /tmp scratch scripts, allows short <=30s health waits & long workspace runs
+  for (const badCmd of [
+    "nohup python3 /tmp/probe8.py > /tmp/p8.log 2>&1 &",
+    "cd /tmp && nohup bash -c 'python3 probe8.py' > /tmp/p8.log 2>&1 &",
+  ]) {
+    const res = evaluateShellPermission(badCmd, { agent: "build" });
+    assert.equal(res.deny, true, `expected deny for: ${badCmd}`);
+    assert.match(res.message, /nohup/i);
+  }
+  for (const longTmpCmd of [
+    "timeout 1500 .venv/bin/python -u /tmp/probe8.py",
+    "cd /tmp && timeout 10m node check.js",
+    "timeout -k 10 300 python3 /tmp/a.py",
+  ]) {
+    const res = evaluateShellPermission(longTmpCmd, { agent: "build" });
+    assert.equal(res.deny, true, `expected deny for: ${longTmpCmd}`);
+    assert.match(res.message, /<= 180s/);
+  }
+  for (const allowedCmd of [
+    "cd /repo && nohup bash -c 'for i in $(seq 1 5); do timeout 300 .venv/bin/python -u progression.py > /tmp/log 2>&1; grep -q OK /tmp/log && break; sleep 5; done' &",
+    "timeout 15 bash -c 'until curl -sf http://localhost:3000/health; do sleep 1; done'",
+    "timeout 180 python3 /tmp/probe.py",
+    "timeout 600 cargo test",
+    "timeout 600 .venv/bin/python -u progression.py",
+  ]) {
+    assert.equal(evaluateShellPermission(allowedCmd, { agent: "build" }).deny, false, `expected allow for: ${allowedCmd}`);
+  }
+  assert.equal(isPlainFileInspectShell("while true; do sleep 1; done"), false);
+  assert.equal(isPlainFileInspectShell("nohup python3 /tmp/a.py &"), false);
+
+  // 5. Reaching alertAttempts (16) nudges autonomous analyst/critic escalation without blocking workspace edits
+  let alertNote = null;
+  for (let i = 0; i < 16; i += 1) {
+    tracker.recordToolAfter({ sessionID: "sr-2", tool: "edit", input: { filePath: `/repo/f${i}.py` }, status: "completed", text: "ok" });
+    const note = tracker.recordToolAfter({ sessionID: "sr-2", tool: "shell", input: { command: "python3 /repo/check.py" }, status: "completed", text: "ok" });
+    if (i === 15) alertNote = note;
+  }
+  assert.match(alertNote, /16 edit-run attempts without reaching a milestone/);
+  assert.match(alertNote, /analyst/);
+  assert.match(alertNote, /critic/);
+  assert.equal(tracker.evaluateGatedEdit("sr-2", "edit", { filePath: "/repo/f16.py" }).deny, false);
 });

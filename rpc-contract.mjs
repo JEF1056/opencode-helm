@@ -1,5 +1,5 @@
-export const DEBUG_GUARD_RPC = {
-  id: "debug-guard",
+export const HELM_RPC = {
+  id: "helm",
   methods: {
     getSessionState: {
       input: {

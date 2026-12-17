@@ -1,0 +1,7 @@
+id = "helm"
+name = "Helm"
+version = "0.2.0"
+contract = "1.21"
+description = "Session governance, live progress checklist, stuck-loop guardrails, subagent directive sync, and Antigravity advisor."
+entry = "dist/init.js"
+capabilities = ["server-write"]

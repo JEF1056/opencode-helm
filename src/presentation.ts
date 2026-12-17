@@ -1,28 +1,13 @@
-import type { ComposerPillTone, ComposerPillView, IconName } from "@opencode/plugin/gui"
-import type { BaselineDelta, EvolutionEvent, EvolutionKind, ProgressStep, SessionGuardState } from "./rpc.js"
+import type { EvolutionEvent, EvolutionKind, ProgressStep, SessionGuardState } from "./rpc.js"
 
-export const MIN_OPENCODE_VERSION = "2.2.1"
+export type ComposerPillTone = "success" | "warning" | "danger"
+export type IconName = string
 
-function parseVersion(version: string | undefined): number[] {
-  const text = String(version ?? "").trim().replace(/^v/i, "")
-  if (!text) return [0, 0, 0]
-  const core = text.split(/[+-]/)[0]
-  const parts = core.split(".").map((part) => {
-    const parsed = Number.parseInt(part, 10)
-    return Number.isFinite(parsed) ? parsed : 0
-  })
-  while (parts.length < 3) parts.push(0)
-  return parts.slice(0, 3)
-}
-
-export function isCompatibleVersion(version: string | undefined, minimumVersion = MIN_OPENCODE_VERSION): boolean {
-  if (!version || !String(version).trim()) return false
-  const current = parseVersion(version)
-  const minimum = parseVersion(minimumVersion)
-  for (let index = 0; index < 3; index += 1) {
-    if (current[index] !== minimum[index]) return current[index] > minimum[index]
-  }
-  return true
+export interface ComposerPillView {
+  label: string
+  icon: IconName
+  tone: ComposerPillTone
+  title?: string
 }
 
 function fileBasename(target: string): string {
@@ -41,30 +26,15 @@ function truncate(text: string, maxLen: number): string {
   return `${clean.slice(0, Math.max(1, maxLen - 1))}…`
 }
 
-export function isHardStopped(state: SessionGuardState): boolean {
-  const gateCount = state.gateCount ?? 0
-  const maxGates = state.maxGates ?? 0
-  const hitGates = maxGates > 0 && gateCount >= maxGates
-  const hitAttempts = state.stopAttempts !== null && state.attemptsSinceProgress >= state.stopAttempts
-  return hitGates || hitAttempts
-}
-
 export function getPillTone(state: SessionGuardState): ComposerPillTone {
   if (
     state.gatedTargets.length > 0 ||
     state.attemptsSinceProgress >= state.alertAttempts ||
-    isHardStopped(state) ||
-    state.cleanRoomRequired === true ||
-    state.lastCriticVerdict === "REFUTED" ||
-    state.lastCriticVerdict === "INCOMPLETE"
+    (state.stopAttempts !== null && state.attemptsSinceProgress >= state.stopAttempts)
   ) {
     return "danger"
   }
-  if (
-    state.attemptsSinceProgress >= state.checkpointAttempts ||
-    state.lastCheck?.passed === false ||
-    (state.consecutiveFailedChecks ?? 0) >= 6
-  ) {
+  if (state.attemptsSinceProgress >= state.checkpointAttempts || state.lastCheck?.passed === false) {
     return "warning"
   }
   return "success"
@@ -83,6 +53,8 @@ function zeroAttemptLabel(state: SessionGuardState): string {
       return "Reviewed by Critic"
     case "analyst":
       return "Investigated"
+    case "advisor":
+      return "Consulted Antigravity"
     case "compaction":
       return "Compacted context"
     case "milestone":
@@ -206,6 +178,8 @@ export function deriveActivityFocus(state: SessionGuardState): string {
   switch (latest.kind) {
     case "edit": {
       const target = latest.summary.replace(/^Edited\s+/i, "").trim()
+      if (target === "__system__") return "Running shell command"
+      if (target === "__tmp_helper__") return "Editing temporary script"
       return target ? `Editing ${fileBasename(target)}` : "Editing files"
     }
     case "check_pass": {
@@ -224,6 +198,8 @@ export function deriveActivityFocus(state: SessionGuardState): string {
       return "Reviewed by Critic"
     case "analyst":
       return "Investigated by Analyst"
+    case "advisor":
+      return "Consulted Antigravity"
     case "compaction":
       return "Resuming after compaction"
     case "gate":
@@ -245,21 +221,8 @@ export function getLiveFocus(state: SessionGuardState): string {
 }
 
 export function getPillLabel(state: SessionGuardState): string {
-  if ((state.activeCriticCount ?? 0) > 0) {
-    return "Critic reviewing…"
-  }
-  if (isHardStopped(state)) {
-    return "Stopped · awaiting reply"
-  }
   if (state.gatedTargets.length > 0) {
-    const file = fileBasename(state.gatedTargets[0])
-    if (state.cleanRoomRequired && !state.cleanRoomVerifiedSinceArm) {
-      return `Clean-Room · ${file}`
-    }
-    if (state.lastCriticVerdict === "REFUTED" || state.lastCriticVerdict === "INCOMPLETE") {
-      return `Critic ${state.lastCriticVerdict} · ${file}`
-    }
-    return `Paused · ${file}`
+    return `Paused · ${fileBasename(state.gatedTargets[0])}`
   }
 
   const steps = getDisplaySteps(state)
@@ -378,50 +341,13 @@ export function summarizeStatus(state: SessionGuardState): StatusSummary {
         ? `${tries} ${plural(tries, "try", "tries")} (check-in sent · alert at ${alert})`
         : `${tries} ${plural(tries, "try", "tries")} since last progress (alert at ${alert})`
 
-  if ((state.activeCriticCount ?? 0) > 0) {
-    return {
-      tone,
-      badge: "Critic active",
-      headline: "Critic review in progress",
-      explanation: "Workspace edits are paused until the active critic finishes and returns a verdict.",
-      nextMilestone,
-      paceRatio,
-      paceLabel,
-      milestoneRatio,
-    }
-  }
-
-  if (isHardStopped(state)) {
-    const gateCount = state.gateCount ?? 0
-    const maxGates = state.maxGates ?? 0
-    const gateNote = maxGates > 0 ? ` (${gateCount}/${maxGates} gates)` : ""
-    return {
-      tone,
-      badge: "Hard stop",
-      headline: "Stopped · awaiting reply",
-      explanation: `Workspace edits are stopped${gateNote} until you reply with guidance or missing facts.`,
-      nextMilestone,
-      paceRatio,
-      paceLabel,
-      milestoneRatio,
-    }
-  }
-
   if (state.gatedTargets.length > 0) {
     const file = fileBasename(state.gatedTargets[0])
-    const cleanRoomNote =
-      state.cleanRoomRequired && !state.cleanRoomVerifiedSinceArm
-        ? " Clean-Room Reset is active: run a fresh Critic or Analyst before unlocking."
-        : ""
-    const verdictNote =
-      state.lastCriticVerdict && state.lastCriticVerdict !== "PASS"
-        ? ` Critic returned ${state.lastCriticVerdict}${state.lastCriticNextCheck ? ` (Next check: ${state.lastCriticNextCheck})` : ""}.`
-        : ""
     return {
       tone,
-      badge: state.cleanRoomRequired ? "Clean-Room" : "Edits paused",
+      badge: "Edits paused",
       headline: `Paused repeated edits to ${file}`,
-      explanation: `After multiple failed edit-and-run tries in a row on ${file}, edits are paused so the agent diagnoses why instead of patching blindly.${cleanRoomNote}${verdictNote}`,
+      explanation: `After multiple failed edit-and-run tries in a row on ${file}, edits are paused so the agent diagnoses why instead of patching blindly. Unlocks as soon as it runs Critic, Analyst, or records a finding.`,
       nextMilestone,
       paceRatio,
       paceLabel,
@@ -595,15 +521,6 @@ export function parseEvidenceLink(evidence: string): EvidenceLink | undefined {
   return line && Number.isFinite(line) && line > 0 ? { path, line } : { path }
 }
 
-export function formatDelta(delta: BaselineDelta | null): string | undefined {
-  if (!delta) return undefined
-  const parts: string[] = [
-    `Since "${truncate(delta.milestone, 28)}": ${delta.attemptsSince} ${plural(delta.attemptsSince, "try", "tries")}`,
-  ]
-  if (delta.diffStat) parts.push(delta.diffStat)
-  return parts.join(" · ")
-}
-
 export function formatRelativeTime(ts: string | null | undefined, nowMs = Date.now()): string {
   if (!ts) return ""
   const date = new Date(ts)
@@ -620,13 +537,6 @@ export function formatRelativeTime(ts: string | null | undefined, nowMs = Date.n
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 }
 
-export function formatExactTime(ts: string | null | undefined): string {
-  if (!ts) return ""
-  const date = new Date(ts)
-  if (Number.isNaN(date.getTime())) return ts
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-}
-
 export type TimelineTone = "success" | "warning" | "danger" | "neutral"
 
 export interface TimelineItem {
@@ -637,28 +547,32 @@ export interface TimelineItem {
   subtitle?: string
   ts: string
   relativeTime: string
-  exactTime: string
   count: number
   evidence?: string
 }
 
 function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<TimelineItem, "id" | "count"> {
   const relativeTime = formatRelativeTime(ev.ts, nowMs)
-  const exactTime = formatExactTime(ev.ts)
   const summary = ev.summary.trim()
   const detail = ev.detail?.trim()
 
   switch (ev.kind) {
-    case "edit":
+    case "edit": {
+      const target = summary.replace(/^Edited\s+/i, "").trim()
+      const title =
+        target === "__tmp_helper__"
+          ? "Edited temporary script"
+          : target === "__system__"
+            ? "Updated via shell"
+            : summary
       return {
         kind: ev.kind,
         tone: "neutral",
-        title: summary,
-        subtitle: "Modified file; waiting for a check run",
+        title,
         ts: ev.ts,
         relativeTime,
-        exactTime,
       }
+    }
     case "attempt": {
       const match = summary.match(/^Attempt #(\d+):\s*(.+)$/i)
       const num = match?.[1]
@@ -670,7 +584,6 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         subtitle: cmd,
         ts: ev.ts,
         relativeTime,
-        exactTime,
       }
     }
     case "check_pass": {
@@ -682,7 +595,6 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         subtitle: cmd || detail || "Exit 0",
         ts: ev.ts,
         relativeTime,
-        exactTime,
       }
     }
     case "check_fail": {
@@ -695,7 +607,6 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         subtitle: cmd || summary,
         ts: ev.ts,
         relativeTime,
-        exactTime,
       }
     }
     case "milestone": {
@@ -709,7 +620,6 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
           subtitle: detail ? `Check: ${detail}` : undefined,
           ts: ev.ts,
           relativeTime,
-          exactTime,
         }
       }
       const milestone = summary.replace(/^Reached:\s*/i, "").trim()
@@ -720,7 +630,6 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         subtitle: detail,
         ts: ev.ts,
         relativeTime,
-        exactTime,
         evidence: detail,
       }
     }
@@ -733,7 +642,6 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         subtitle: detail,
         ts: ev.ts,
         relativeTime,
-        exactTime,
         evidence: detail,
       }
     }
@@ -742,20 +650,27 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         kind: ev.kind,
         tone: "neutral",
         title: "Asked Critic for review",
-        subtitle: "Independent check of diagnosis or diff",
+        subtitle: "Adversarial review",
         ts: ev.ts,
         relativeTime,
-        exactTime,
       }
     case "analyst":
       return {
         kind: ev.kind,
         tone: "neutral",
         title: "Asked Analyst to investigate",
-        subtitle: "Deep read-only investigation",
+        subtitle: "Read-only deep dive",
         ts: ev.ts,
         relativeTime,
-        exactTime,
+      }
+    case "advisor":
+      return {
+        kind: ev.kind,
+        tone: "neutral",
+        title: "Consulted Antigravity advisor",
+        subtitle: "External second opinion",
+        ts: ev.ts,
+        relativeTime,
       }
     case "gate": {
       const match = summary.match(/^Gated\s+([^\s(]+)/i)
@@ -767,7 +682,6 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         subtitle: "Consecutive failed edit-run tries; unlocks on next diagnosis",
         ts: ev.ts,
         relativeTime,
-        exactTime,
       }
     }
     case "compaction":
@@ -775,10 +689,9 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         kind: ev.kind,
         tone: "neutral",
         title: summary.replace(/^Compaction/i, "Compacted conversation"),
-        subtitle: "Summarized earlier turns to preserve context",
+        subtitle: "Context summarized",
         ts: ev.ts,
         relativeTime,
-        exactTime,
       }
   }
 }
@@ -788,11 +701,11 @@ export function formatEvolutionTimeline(events: readonly EvolutionEvent[], nowMs
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const ev = events[i]
     const prev = grouped[grouped.length - 1]
-    if (ev.kind === "edit" && prev && prev.kind === "edit" && prev.title === ev.summary.trim()) {
+    const item = humanizeEvolutionEvent(ev, nowMs)
+    if (ev.kind === "edit" && prev && prev.kind === "edit" && prev.title === item.title) {
       prev.count += 1
       continue
     }
-    const item = humanizeEvolutionEvent(ev, nowMs)
     grouped.push({
       id: `${ev.ts}-${i}`,
       count: 1,
@@ -802,76 +715,50 @@ export function formatEvolutionTimeline(events: readonly EvolutionEvent[], nowMs
   return grouped
 }
 
-export interface SteerAction {
-  id: string
-  label: string
-  prompt: string
+export type TimelineFilter = "all" | "milestones" | "checks" | "edits"
+
+const TIMELINE_MILESTONE_KINDS = new Set<EvolutionKind>([
+  "milestone",
+  "disproven",
+  "gate",
+  "critic",
+  "analyst",
+  "advisor",
+  "compaction",
+])
+const TIMELINE_CHECK_KINDS = new Set<EvolutionKind>(["check_pass", "check_fail", "attempt"])
+
+export function filterTimelineItems(items: readonly TimelineItem[], filter: TimelineFilter): TimelineItem[] {
+  if (filter === "all") return [...items]
+  if (filter === "milestones") return items.filter((item) => TIMELINE_MILESTONE_KINDS.has(item.kind))
+  if (filter === "checks") return items.filter((item) => TIMELINE_CHECK_KINDS.has(item.kind))
+  return items.filter((item) => item.kind === "edit")
 }
 
-export function getContextualActions(state: SessionGuardState): SteerAction[] {
-  const actions: SteerAction[] = []
+export interface CheckHistorySummary {
+  passed: number
+  failed: number
+  recent: Array<{ passed: boolean; command: string; ts: string }>
+}
 
-  if (isHardStopped(state)) {
-    actions.push({
-      id: "escalation-handoff",
-      label: "Ask for Escalation Handoff",
-      prompt: "Provide the Escalation Handoff: current goal, disproven hypotheses, raw failing output, and the 1-2 missing facts you need from me.",
-    })
+export function summarizeChecks(events: readonly EvolutionEvent[], limit = 8): CheckHistorySummary {
+  let passed = 0
+  let failed = 0
+  const runs: Array<{ passed: boolean; command: string; ts: string }> = []
+  for (const ev of events) {
+    if (ev.kind !== "check_pass" && ev.kind !== "check_fail") continue
+    const isPass = ev.kind === "check_pass"
+    if (isPass) passed += 1
+    else failed += 1
+    const command = ev.summary.replace(/^Check (?:passed|failed):\s*/i, "").trim() || ev.summary.trim()
+    runs.push({ passed: isPass, command, ts: ev.ts })
   }
-
-  if (state.gatedTargets.length > 0) {
-    const file = fileBasename(state.gatedTargets[0])
-    actions.push({
-      id: "unpause-new-angle",
-      label: "Unpause & try a new angle",
-      prompt: `Pause patching ${file} blindly. Record what failed so far with \`progress\`, test a hypothesis in a different layer (or consult critic/analyst), and continue.`,
-    })
-    actions.push({
-      id: "explain-gate",
-      label: "Summarize why edits failed",
-      prompt: `Summarize the exact raw errors from the last few failed tries on ${file} before making any more edits.`,
-    })
+  const cap = limit > 0 ? limit : 0
+  return {
+    passed,
+    failed,
+    recent: cap > 0 ? runs.slice(-cap) : [],
   }
-
-  if (state.baselineDelta && state.baselineDelta.attemptsSince >= 2) {
-    actions.push({
-      id: "compare-baseline",
-      label: `Compare diff since "${truncate(state.baselineDelta.milestone, 20)}"`,
-      prompt: `Inspect \`git diff\` since milestone "${state.baselineDelta.milestone}" and check whether recent edits actually move us closer to the goal.`,
-    })
-  }
-
-  if (state.attemptsSinceProgress >= state.checkpointAttempts) {
-    actions.push({
-      id: "pause-evidence",
-      label: "Pause & summarize raw evidence",
-      prompt: "Pause editing and summarize the raw observed evidence (exact logs, exit codes, and file:line pointers) before proposing the next change.",
-    })
-  }
-
-  if (isChecklistStale(state)) {
-    actions.push({
-      id: "refresh-checklist",
-      label: "Ask agent to update checklist",
-      prompt: "Update your Progress checklist via progress({ focus, steps }) to reflect what is done and what you are working on now.",
-    })
-  }
-
-  actions.push({
-    id: "plain-status",
-    label: "Ask for plain status",
-    prompt: "Give me a short plain-English status update: what works now, what is still failing, and what you are testing next.",
-  })
-
-  if (actions.length < 3) {
-    actions.push({
-      id: "review-diff",
-      label: "Review git diff",
-      prompt: "Run `git diff --stat` and double-check that all current changes match the goal with no leftover speculative edits.",
-    })
-  }
-
-  return actions.slice(0, 4)
 }
 
 export interface TransitionAlert {
@@ -885,15 +772,6 @@ export function shouldNotifyTransition(
   next: SessionGuardState,
 ): TransitionAlert | undefined {
   if (!next.hasActivity) return undefined
-
-  const wasHardStopped = prev ? isHardStopped(prev) : false
-  if (isHardStopped(next) && !wasHardStopped) {
-    return {
-      kind: "gate",
-      title: "Stopped · awaiting reply",
-      description: "Escalation limit reached. Open Progress to review disproven ideas and reply to continue.",
-    }
-  }
 
   const wasGated = (prev?.gatedTargets.length ?? 0) > 0
   if (next.gatedTargets.length > 0 && !wasGated) {

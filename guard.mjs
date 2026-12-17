@@ -139,9 +139,6 @@ const SQL_WRITE_RE = /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM)\
 const OPENCODE_PROCESS_RE = /\bopencode(?:-cli|-pty)?\b/i;
 const OPENCODE_INTERNAL_DB_RE =
   /(?:(?:\.local\/share\/opencode|\.opencode-mem|\.config\/opencode)\/[^\s"']*\.(?:db|sqlite\d?)\b|\b(?:opencode\.db|ensemble\.db|project_[a-f0-9]+_shard_\d+\.db)\b)/i;
-const SQLITE_LOCKED_RE = /\bdatabase is locked\b/i;
-const DB_CP_NO_WAL_RE = /\bcp\b[^\n]*\.(?:db|sqlite\d?)(?:[\s"']|$)/i;
-const DB_CP_WITH_WAL_RE = /-(?:wal|shm)\b|\.(?:db|sqlite\d?)\*/i;
 const PROTECTED_SYSTEM_PATH_RE = /(?:^|[\s"'])\/(Applications|System|Library|var\/root)(?:\/|[\s"']|$)/;
 const INPUT_TAP_RE = /\b(CGEventTap|cghidEventTap|clickbridge)\b/;
 const INPUT_TAP_EXEC_VERBS = new Set([
@@ -185,6 +182,73 @@ function extractKillTargetPids(tokens) {
     }
   }
   return { pids: isProbeZero ? [] : pids, isProbeZero };
+}
+
+function parseDurationSeconds(tok) {
+  if (typeof tok !== "string" || !tok) return null;
+  if (/^inf(?:inity)?$/i.test(tok)) return Infinity;
+  const m = tok.match(/^(\d+(?:\.\d+)?|\.\d+)([smhd])?$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  const unit = m[2] ? m[2].toLowerCase() : "s";
+  const mult = unit === "m" ? 60 : unit === "h" ? 3600 : unit === "d" ? 86400 : 1;
+  return n * mult;
+}
+
+function extractSleepSeconds(tokens) {
+  let total = 0;
+  let sawDuration = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === "--" || tok.startsWith("-")) continue;
+    const secs = parseDurationSeconds(tok);
+    if (secs === null) continue;
+    if (secs === Infinity) return Infinity;
+    total += secs;
+    sawDuration = true;
+  }
+  return sawDuration ? total : 0;
+}
+
+function isTmpScriptCommand(stripped) {
+  return (
+    /(?:^|[\s'"=])\/(?:private\/)?tmp\/[^\s'"]+\.(?:py|sh|js|mjs|ts)\b/.test(stripped) ||
+    /(?:^|&&|;|\s)cd\s+\/(?:private\/)?tmp\b/.test(stripped)
+  );
+}
+
+function extractTimeoutSeconds(stripped) {
+  let maxSecs = 0;
+  for (const seg of splitShellSegments(stripped)) {
+    const tokens = tokenizeSimple(seg.text);
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (path.posix.basename(tokens[i]) !== "timeout") continue;
+      let j = i + 1;
+      while (j < tokens.length) {
+        const t = tokens[j];
+        if (t === "--") {
+          j += 1;
+          break;
+        }
+        if (t === "-k" || t === "-s" || t === "--kill-after" || t === "--signal") {
+          j += 2;
+          continue;
+        }
+        if (t.startsWith("-")) {
+          j += 1;
+          continue;
+        }
+        break;
+      }
+      if (j < tokens.length) {
+        const secs = parseDurationSeconds(tokens[j]);
+        if (secs !== null && secs > maxSecs) maxSecs = secs;
+      }
+      break;
+    }
+  }
+  return maxSecs;
 }
 
 function stripHeredocs(command) {
@@ -292,9 +356,6 @@ function isMutatingSegment(verb, tokens, rawSegment = "", rawCommand = "") {
   if (verb === "osascript") {
     return isMutatingOsascript(rawSegment, tokens, rawCommand);
   }
-  if (verb === "sed" && tokens.some((t) => t === "-i" || t.startsWith("-i") || t === "--in-place")) {
-    return true;
-  }
   if (MUTATING_VERBS.has(verb)) return true;
   const sub = tokens[1] || "";
   if (verb === "systemextensionsctl") {
@@ -339,14 +400,14 @@ function evaluateHighRiskHostMutation(command, pipelines) {
     return {
       ask: true,
       message:
-        "[debug-guard] DYLD_INSERT_LIBRARIES runtime injection requires explicit user approval.",
+        "[helm] DYLD_INSERT_LIBRARIES runtime injection requires explicit user approval.",
     };
   }
   if (/\b(CGEventTap|cghidEventTap)\b/.test(command) && /(?:>>?|<<|\btee\b)/.test(command)) {
     return {
       ask: true,
       message:
-        "[debug-guard] Global input tap / CGEventTap helper requires explicit user approval and critic verification.",
+        "[helm] Global input tap / CGEventTap helper requires explicit user approval and critic verification.",
     };
   }
 
@@ -361,19 +422,19 @@ function evaluateHighRiskHostMutation(command, pipelines) {
         return {
           ask: true,
           message:
-            "[debug-guard] Global input tap / CGEventTap helper requires explicit user approval and critic verification.",
+            "[helm] Global input tap / CGEventTap helper requires explicit user approval and critic verification.",
         };
       }
       if (verb === "tccutil") {
         return {
           ask: true,
-          message: `[debug-guard] TCC database modification ("tccutil") requires explicit user approval.`,
+          message: `[helm] TCC database modification ("tccutil") requires explicit user approval.`,
         };
       }
       if (verb === "sqlite3" && /TCC\.db/i.test(text) && SQL_WRITE_RE.test(text)) {
         return {
           ask: true,
-          message: `[debug-guard] Writing to TCC.db via sqlite3 requires explicit user approval.`,
+          message: `[helm] Writing to TCC.db via sqlite3 requires explicit user approval.`,
         };
       }
       if (
@@ -385,20 +446,20 @@ function evaluateHighRiskHostMutation(command, pipelines) {
         return {
           ask: true,
           message:
-            "[debug-guard] Direct sqlite3 writes to live OpenCode/opencode-mem DBs risk WAL corruption or lock deadlocks. Prefer native tool APIs (e.g., tools.memory forget/list) or confirm explicitly.",
+            "[helm] Direct sqlite3 writes to live OpenCode/opencode-mem DBs risk WAL corruption or lock deadlocks. Prefer native tool APIs (e.g., tools.memory forget/list) or confirm explicitly.",
         };
       }
       if (verb === "gh" && tokens[1] === "repo" && tokens[2] === "delete") {
         return {
           ask: true,
           message:
-            '[debug-guard] Irreversible GitHub repository deletion ("gh repo delete") requires explicit user approval — verify repo ownership first.',
+            '[helm] Irreversible GitHub repository deletion ("gh repo delete") requires explicit user approval — verify repo ownership first.',
         };
       }
       if ((verb === "cp" || verb === "mv" || verb === "dd") && /TCC\.db/i.test(text)) {
         return {
           ask: true,
-          message: `[debug-guard] Modifying TCC.db files requires explicit user approval.`,
+          message: `[helm] Modifying TCC.db files requires explicit user approval.`,
         };
       }
       if (
@@ -407,13 +468,13 @@ function evaluateHighRiskHostMutation(command, pipelines) {
       ) {
         return {
           ask: true,
-          message: `[debug-guard] Killing system daemon (${verb}) requires explicit user approval.`,
+          message: `[helm] Killing system daemon (${verb}) requires explicit user approval.`,
         };
       }
       if (verb === "security" && ["add-trusted-cert", "import"].includes(tokens[1] || "")) {
         return {
           ask: true,
-          message: `[debug-guard] Modifying keychain certificates ("security ${tokens[1]}") requires explicit user approval.`,
+          message: `[helm] Modifying keychain certificates ("security ${tokens[1]}") requires explicit user approval.`,
         };
       }
       if (
@@ -425,13 +486,13 @@ function evaluateHighRiskHostMutation(command, pipelines) {
       ) {
         return {
           ask: true,
-          message: `[debug-guard] Modifying permissions/signatures/xattrs on system or /Applications path ("${verb}") requires explicit user approval.`,
+          message: `[helm] Modifying permissions/signatures/xattrs on system or /Applications path ("${verb}") requires explicit user approval.`,
         };
       }
       if (verb === "installer" && tokens.slice(1).includes("-pkg")) {
         return {
           ask: true,
-          message: `[debug-guard] Installing a macOS .pkg ("installer -pkg") requires explicit user approval.`,
+          message: `[helm] Installing a macOS .pkg ("installer -pkg") requires explicit user approval.`,
         };
       }
       if (
@@ -442,13 +503,13 @@ function evaluateHighRiskHostMutation(command, pipelines) {
       ) {
         return {
           ask: true,
-          message: `[debug-guard] Installing a macOS app/driver ("${verb} ${tokens[1]}") requires explicit user approval.`,
+          message: `[helm] Installing a macOS app/driver ("${verb} ${tokens[1]}") requires explicit user approval.`,
         };
       }
       if (verb === "systemextensionsctl" && ["reset", "developer", "uninstall"].includes(tokens[1] || "")) {
         return {
           ask: true,
-          message: `[debug-guard] System extension mutation ("systemextensionsctl ${tokens[1]}") requires explicit user approval.`,
+          message: `[helm] System extension mutation ("systemextensionsctl ${tokens[1]}") requires explicit user approval.`,
         };
       }
       if (
@@ -457,7 +518,7 @@ function evaluateHighRiskHostMutation(command, pipelines) {
       ) {
         return {
           ask: true,
-          message: `[debug-guard] launchd service mutation ("launchctl ${tokens[1]}") requires explicit user approval.`,
+          message: `[helm] launchd service mutation ("launchctl ${tokens[1]}") requires explicit user approval.`,
         };
       }
       if (verb === "osascript") {
@@ -465,7 +526,7 @@ function evaluateHighRiskHostMutation(command, pipelines) {
         if (GUI_OSASCRIPT_RE.test(source)) {
           return {
             ask: true,
-            message: `[debug-guard] Mutating GUI osascript requires explicit user approval.`,
+            message: `[helm] Mutating GUI osascript requires explicit user approval.`,
           };
         }
       }
@@ -513,8 +574,19 @@ function splitShellSegments(command) {
       i++;
       continue;
     }
-    if (ch === ";" || ch === "|") {
+    if (ch === ";" || ch === "|" || ch === "\n") {
       segments.push({ text: cur.trim(), sepAfter: ch });
+      cur = "";
+      continue;
+    }
+    if (
+      ch === "&" &&
+      command[i + 1] !== "&" &&
+      command[i + 1] !== ">" &&
+      command[i - 1] !== ">" &&
+      command[i - 1] !== "<"
+    ) {
+      segments.push({ text: cur.trim(), sepAfter: "&" });
       cur = "";
       continue;
     }
@@ -631,7 +703,7 @@ export function evaluateWriteFootgun(tool, input) {
     return {
       deny: true,
       message:
-        "[debug-guard] Active CGEventTap re-posting events without an eventSourceUserData self-tag causes an infinite feedback loop. Tag synthetic events and ignore tagged events, or use .listenOnly.",
+        "[helm] Active CGEventTap re-posting events without an eventSourceUserData self-tag causes an infinite feedback loop. Tag synthetic events and ignore tagged events, or use .listenOnly.",
     };
   }
   return { deny: false };
@@ -679,6 +751,7 @@ export function evaluateShellPermission(command, options = {}) {
     agent,
     sessionMode = null,
     _depth = 0,
+    _maxTimeoutSec = 0,
     protectedPids = [process.pid, process.ppid].filter((p) => Number.isInteger(p) && p > 1),
   } = options;
   if (typeof command !== "string" || !command.trim()) {
@@ -687,6 +760,36 @@ export function evaluateShellPermission(command, options = {}) {
   const protectedPidSet = new Set(protectedPids.filter((p) => Number.isInteger(p) && p > 1));
 
   const stripped = stripHeredocs(command);
+  const timeoutSec = Math.max(_maxTimeoutSec, extractTimeoutSeconds(stripped));
+  if (
+    /\b(?:while|until)\b[\s\S]{0,200}\bdo\b[\s\S]{0,200}\bsleep\s+\d+/.test(stripped) &&
+    !(timeoutSec > 0 && timeoutSec <= 30)
+  ) {
+    return {
+      effect: "deny",
+      deny: true,
+      ask: false,
+      message:
+        "[helm] Do not poll in a long or unbounded while/until sleep loop in shell (short `timeout <= 30` health checks are allowed). Run bounded commands directly or use `background: true` and end your turn to be notified automatically when it finishes.",
+    };
+  }
+  if (/(?:^|[\s;&|])nohup\b/.test(stripped) && isTmpScriptCommand(stripped)) {
+    return {
+      effect: "deny",
+      deny: true,
+      ask: false,
+      message:
+        "[helm] Do not detach /tmp scratch scripts with nohup (it hides exit codes and causes polling loops). Run bounded directly with timeout (e.g. `timeout 120 python3 /tmp/probe.py`) or use `background: true`.",
+    };
+  }
+  if (isTmpScriptCommand(stripped) && timeoutSec > 180) {
+    return {
+      effect: "deny",
+      deny: true,
+      ask: false,
+      message: `[helm] Keep /tmp scratch script timeouts <= 180s (got ${timeoutSec}s). Bound the script's iterations instead of raising the timeout, or move a real long-running job into the workspace.`,
+    };
+  }
   const segments = splitShellSegments(stripped);
 
   // Group into pipelines (segments joined by `|`)
@@ -744,7 +847,7 @@ export function evaluateShellPermission(command, options = {}) {
             deny: true,
             ask: false,
             message:
-              "[debug-guard] Killing the active OpenCode host/service process aborts this session and breaks MCP/memory tools. Use native tool APIs instead of killing the daemon.",
+              "[helm] Killing the active OpenCode host/service process aborts this session and breaks MCP/memory tools. Use native tool APIs instead of killing the daemon.",
           };
         }
       }
@@ -758,7 +861,16 @@ export function evaluateShellPermission(command, options = {}) {
           deny: true,
           ask: false,
           message:
-            "[debug-guard] Killing the active OpenCode host/service process aborts this session and breaks MCP/memory tools. Use native tool APIs instead of killing the daemon.",
+            "[helm] Killing the active OpenCode host/service process aborts this session and breaks MCP/memory tools. Use native tool APIs instead of killing the daemon.",
+        };
+      }
+      if (seg.verb === "sleep" && extractSleepSeconds(seg.tokens) >= 15) {
+        return {
+          effect: "deny",
+          deny: true,
+          ask: false,
+          message:
+            "[helm] Do not poll with `sleep >= 15s` in shell. Run bounded commands directly (e.g. `timeout 180 ...`) or use `background: true` and end your turn to be notified automatically when it finishes.",
         };
       }
     }
@@ -773,7 +885,7 @@ export function evaluateShellPermission(command, options = {}) {
             ask: false,
             message:
               isLockedMode && !READ_ONLY_AGENTS.has(agent)
-                ? `[debug-guard] Session is in /${sessionMode} read-only mode. Do not run mutating shell commands (${seg.verb}); run /go or reply "proceed" to unlock.`
+                ? `[helm] Session is in /${sessionMode} read-only mode. Do not run mutating shell commands (${seg.verb}); run /go or reply "proceed" to unlock.`
                 : `Agent "${agent}" is read-only. Do not mutate files, processes, or system state during diagnosis; report the verified fix and verification command for the build agent.`,
           };
         }
@@ -784,30 +896,13 @@ export function evaluateShellPermission(command, options = {}) {
       for (const seg of pipe) {
         const inner = extractWrappedCommand(seg.verb, seg.tokens);
         if (inner) {
-          const innerRes = evaluateShellPermission(inner, { ...options, _depth: _depth + 1 });
+          const innerRes = evaluateShellPermission(inner, {
+            ...options,
+            _depth: _depth + 1,
+            _maxTimeoutSec: timeoutSec,
+          });
           if (innerRes.deny) return innerRes;
           if (innerRes.ask && !wrappedAsk) wrappedAsk = innerRes;
-        }
-      }
-    }
-  }
-
-  if (segments.length > 1) {
-    for (const pipe of pipelines) {
-      for (const seg of pipe) {
-        if (
-          seg.verb === "sleep" &&
-          seg.tokens[1] &&
-          /^\d+(?:\.\d+)?$/.test(seg.tokens[1]) &&
-          Number(seg.tokens[1]) >= 60
-        ) {
-          return {
-            effect: "deny",
-            deny: true,
-            ask: false,
-            message:
-              `[debug-guard] Denied chained \`sleep ${seg.tokens[1]}\` polling loop. End your turn with no tool calls to wait for a running background shell, or inspect logs directly without sleeping.`,
-          };
         }
       }
     }
@@ -915,7 +1010,7 @@ export function isPlainFileInspectShell(command) {
     }
     if (PLAIN_FILE_INSPECT_VERBS.has(verb)) {
       hasInspectVerb = true;
-    } else if (verb !== "echo" && verb !== "cd") {
+    } else if (verb !== "echo") {
       return false;
     }
   }
@@ -926,14 +1021,54 @@ export function isPlainFileInspectShell(command) {
  * Create a per-session sliding-window stuck, circuit-breaker, compaction, and quality-tip tracker.
  */
 const CHECK_FAILURE_RE =
-  /\b(FAIL|FAILED|FAILURE|AssertionError|Traceback|Segmentation fault|fatal error|command not found|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*|TimeoutError|ETIMEDOUT)\b/i;
+  /\b(FAIL|FAILED|FAILURE|AssertionError|Traceback|Segmentation fault|fatal error|command not found|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*)\b/i;
 const CHECK_PASS_CMD_RE =
   /\b(test\.sh|build\.sh|pytest|vitest|jest|mocha|cargo\s+(?:test|build|check)|go\s+test|npm\s+(?:test|run\s+(?:test|build))|swift\s+(?:test|build)|node\s+--test)\b/i;
 const BUILD_OR_TEST_CMD_RE =
   /\b(test\.sh|build\.sh|test|build|pytest|cargo|npm\s+(?:test|run\s+build)|swift\s+(?:test|build)|go\s+test|node\s+--test|jest|vitest)\b/i;
 const NON_EXEC_CHECK_RE =
-  /\b(?:py_compile|ruff|flake8|eslint)\b|\bast\.parse\b|\bnode\s+--check\b|\b(?:bash|sh|zsh)\s+-n\b|(?:^|\s)(?:--help|-h)(?:\s|$)/i;
-const NON_RUNNER_VERBS = new Set(["echo", "printf", "git", "ls", "stat", "wc", "diff", "file", "chmod", "cp", "mv", "rm", "touch", "mkdir", "which"]);
+  /\b(?:py_compile|ruff|flake8|eslint)\b|\bast\.parse\s*\(|\bnode\s+--check\b|\b(?:bash|sh|zsh)\s+-n\b|(?:^|\s)(?:--help|-h)(?:\s|$)/i;
+const NON_CHECK_SHELL_VERBS = new Set([
+  "cat", "head", "tail", "sed", "nl", "grep", "rg", "find", "ls", "stat", "wc",
+  "diff", "file", "which", "type", "date", "echo", "printf", "ps", "pgrep",
+  "lsof", "pwd", "env", "id", "uname", "awk", "sort", "uniq", "tr", "cut",
+  "mdfind", "kill", "pkill", "sleep", "rm", "mv", "cp", "mkdir", "chmod",
+  "touch", "true", "false", "test", "[",
+]);
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  "status", "diff", "log", "show", "branch", "rev-parse", "ls-files", "describe", "tag",
+]);
+
+function extractGitSubcommand(tokens) {
+  const skipArgFlags = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (skipArgFlags.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    return tok;
+  }
+  return "";
+}
+
+export function isNonCheckShell(command) {
+  if (typeof command !== "string" || !command.trim()) return true;
+  if (isPlainFileInspectShell(command) || NON_EXEC_CHECK_RE.test(command)) return true;
+  const segments = splitShellSegments(stripHeredocs(command));
+  if (segments.length === 0) return true;
+  for (const seg of segments) {
+    if (!seg.text) continue;
+    const { verb, tokens } = extractVerb(seg.text);
+    if (!verb) continue;
+    if (NON_CHECK_SHELL_VERBS.has(verb)) continue;
+    if (verb === "git" && READ_ONLY_GIT_SUBCOMMANDS.has(extractGitSubcommand(tokens))) continue;
+    return false;
+  }
+  return true;
+}
+const NON_RUNNER_VERBS = new Set(["git", "ls", "stat", "wc", "diff", "file", "chmod", "cp", "mv", "rm", "touch", "mkdir", "which"]);
 const INLINE_SECRET_RE = /\b([A-Z0-9_]*(?:PASS(?:WORD)?|SECRET|TOKEN|API_?KEY|AUTH))\s*=\s*(?:"[^"]*"|'[^']*'|\S+)/gi;
 const PRIVATE_TAG_RE = /<private>[\s\S]*?<\/private>/gi;
 const MAX_EVOLUTION_EVENTS = 60;
@@ -965,74 +1100,12 @@ function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function stripCmdPrefixes(normCmd) {
-  let cur = normCmd;
-  while (cur) {
-    const cdMatch = cur.match(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*(.+)$/);
-    if (cdMatch) {
-      cur = cdMatch[1].trim();
-      continue;
-    }
-    const envMatch = cur.match(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+(.+)$/);
-    if (envMatch) {
-      cur = envMatch[1].trim();
-      continue;
-    }
-    if (/^env\s+/.test(cur)) {
-      cur = cur.replace(/^env\s+/, "").trim();
-      continue;
-    }
-    break;
-  }
-  return cur;
-}
-
 function matchesDeclaredCheck(cmd, declaredCheck) {
   if (typeof cmd !== "string" || typeof declaredCheck !== "string") return false;
   const normCmd = cmd.trim().replace(/\s+/g, " ");
   const normCheck = declaredCheck.trim().replace(/\s+/g, " ");
   if (!normCmd || !normCheck) return false;
-  const stripped = stripCmdPrefixes(normCmd);
-  if (stripped === normCheck) return true;
-  if (stripped.startsWith(normCheck)) {
-    const next = stripped[normCheck.length];
-    return next === " " || next === ";" || next === "&" || next === "|";
-  }
-  return false;
-}
-
-export function outputSuppressed(cmd) {
-  if (typeof cmd !== "string" || !cmd.trim()) return false;
-  const segments = splitShellSegments(cmd);
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i];
-    const prev = i > 0 ? segments[i - 1] : null;
-    const { verb, tokens } = extractVerb(seg.text);
-    // Stdout file redirection or >/dev/null / &>/dev/null (bare 2>&1 is NOT suppressed).
-    const unquoted = seg.text
-      .replace(/"(?:\\.|[^"\\])*"/g, '""')
-      .replace(/'[^']*'/g, "''")
-      .replace(/(?:^|\s)2>&1(?=\s|$|[;|&])/g, " ");
-    if (hasRealFileOutput(unquoted, tokens) || /(?:^|\s)(?:1?>|>>|&>)\s*\S+/.test(unquoted)) {
-      return true;
-    }
-    // Exit-masking: `|| true`, `|| :`, `; exit 0`
-    if (prev?.sepAfter === "||" && (verb === "true" || verb === ":")) return true;
-    if (prev?.sepAfter === ";" && verb === "exit" && tokens[1] === "0") return true;
-    // Output-swallowing pipes: `| grep -q`, `| tail -n0`, `| head -0`
-    if (prev?.sepAfter === "|") {
-      if (verb === "grep" && tokens.some((t) => t === "--quiet" || /^-[A-Za-z]*q/.test(t))) return true;
-      if (
-        (verb === "tail" || verb === "head") &&
-        (tokens.includes("-0") ||
-          tokens.includes("-n0") ||
-          (tokens.includes("-n") && tokens[tokens.indexOf("-n") + 1] === "0"))
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return normCmd === normCheck || normCmd.includes(normCheck);
 }
 
 function runsEditedTarget(cmd, target) {
@@ -1044,11 +1117,6 @@ function runsEditedTarget(cmd, target) {
   if (verb && NON_RUNNER_VERBS.has(verb)) return false;
   const targetRe = new RegExp(`(?:^|[\\s/"'=])${escapeRegExp(base)}(?:$|[\\s"'():])`);
   return cmd.includes(target) || targetRe.test(cmd);
-}
-
-function extractRunTargetKey(cmd) {
-  if (typeof cmd !== "string") return "";
-  return cmd.trim().replace(/\s+/g, " ").slice(0, 120);
 }
 
 export function captureGitSnapshot(workDir = process.cwd()) {
@@ -1153,7 +1221,7 @@ export function pruneLedgerFiles(ledgerDir, maxAgeDays = 14, nowMs = Date.now())
   return pruneJsonFiles(ledgerDir, maxAgeDays, nowMs);
 }
 
-export function extractContextMessageText(msg) {
+function extractContextMessageText(msg) {
   if (!msg || typeof msg !== "object") return "";
   if (typeof msg.metadata?.displayText === "string") return msg.metadata.displayText;
   if (typeof msg.text === "string") return msg.text;
@@ -1176,7 +1244,8 @@ function isUserDirectiveMessage(msg) {
   if (msg.role === "user") {
     if (msg.synthetic === true || msg.metadata?.synthetic === true || msg.metadata?.source) return false;
     const raw = extractContextMessageText(msg);
-    if (raw.trimStart().startsWith("[debug-guard]")) return false;
+    const trimmedStart = raw.trimStart();
+    if (trimmedStart.startsWith("[helm]") || trimmedStart.startsWith("[debug-guard]")) return false;
     if (raw.includes("<conversation-checkpoint>")) return false;
     return true;
   }
@@ -1190,6 +1259,28 @@ function hasCompactionMarker(messages) {
     if (m.role === "user" && extractContextMessageText(m).includes("<conversation-checkpoint>")) return true;
     return false;
   });
+}
+
+function extractCommittedCompactionKeys(messages) {
+  const keys = [];
+  for (const m of messages) {
+    if (!m || typeof m !== "object") continue;
+    if (m.type === "compaction") {
+      if (m.status === "running" || m.status === "failed") continue;
+      const key =
+        typeof m.id === "string" && m.id
+          ? m.id
+          : `compaction:${m.time?.created ?? (typeof m.summary === "string" ? m.summary.slice(0, 64) : "anon")}`;
+      keys.push(key);
+    } else if (m.role === "user" && extractContextMessageText(m).includes("<conversation-checkpoint>")) {
+      const key =
+        typeof m.id === "string" && m.id
+          ? m.id
+          : `checkpoint:${extractContextMessageText(m).slice(0, 64)}`;
+      keys.push(key);
+    }
+  }
+  return keys;
 }
 
 export function createStuckTracker({
@@ -1209,22 +1300,15 @@ export function createStuckTracker({
   stopAttempts = null,
   stopMode = "ask",
   gateMode = "soft",
-  maxGates = 0,
-  serialTurns = 8,
   maxParallelSubagents = 3,
   gitSnapshotFn = captureGitSnapshot,
 } = {}) {
   const sessions = new Map();
-  const criticVerdictsByChild = new Map();
-  const consumedCriticChildren = new Set();
-  const childToParent = new Map();
-  let latestCriticLaunchParent = null;
   const resolvedDirectivesDir = directivesPath === null ? null : (directivesDir ?? (typeof directivesPath === "string" ? directivesPath : null));
   const resolvedLedgerDir = ledgerPath === null ? null : (ledgerDir ?? (typeof ledgerPath === "string" ? ledgerPath : null));
   const normalizedGateMode = gateMode === "advisory" ? "advisory" : "soft";
   const normalizedStopMode = stopMode === "gate" ? "gate" : "ask";
   const resolvedStopAttempts = typeof stopAttempts === "number" && stopAttempts > 0 ? stopAttempts : null;
-  const resolvedMaxGates = typeof maxGates === "number" && maxGates > 0 ? Math.floor(maxGates) : 0;
 
   function nowIso() {
     return new Date(nowFn()).toISOString();
@@ -1362,10 +1446,6 @@ export function createStuckTracker({
         s.reached.length > 0 ||
         s.disproven.length > 0 ||
         s.gatedTargets.size > 0 ||
-        s.gateCount > 0 ||
-        s.breakerTripsByTarget.size > 0 ||
-        s.cleanRoomRequired ||
-        Boolean(s.lastCriticVerdict) ||
         s.compactionCount > 0 ||
         s.evolution.length > 0,
       ),
@@ -1392,17 +1472,12 @@ export function createStuckTracker({
         snapshotSha: r.snapshotSha ?? null,
         diffStat: r.diffStat ? maskPrivateTags(r.diffStat) : null,
       })),
-      disproven: s.disproven.map((d) => {
-        const out = {
-          hypothesis: maskPrivateTags(d.hypothesis),
-          evidence: maskPrivateTags(d.evidence),
-          ts: d.ts,
-        };
-        if (d.source) out.source = maskPrivateTags(d.source);
-        return out;
-      }),
+      disproven: s.disproven.map((d) => ({
+        hypothesis: maskPrivateTags(d.hypothesis),
+        evidence: maskPrivateTags(d.evidence),
+        ts: d.ts,
+      })),
       attemptsSinceProgress: s.attemptsSinceProgress,
-      consecutiveFailedChecks: s.consecutiveFailedChecks,
       totalAttempts: s.totalAttempts,
       lastCheck: s.lastCheck
         ? {
@@ -1413,14 +1488,8 @@ export function createStuckTracker({
           }
         : null,
       gatedTargets: [...s.gatedTargets].map((t) => maskPrivateTags(t)),
-      gateCount: s.gateCount,
-      breakerTripsByTarget: Object.fromEntries(s.breakerTripsByTarget),
-      lastGateAt: s.lastGateAt || 0,
-      cleanRoomRequired: Boolean(s.cleanRoomRequired),
-      cleanRoomVerifiedSinceArm: Boolean(s.cleanRoomVerifiedSinceArm),
-      lastCriticVerdict: s.lastCriticVerdict ?? null,
-      lastCriticNextCheck: s.lastCriticNextCheck ? maskPrivateTags(s.lastCriticNextCheck) : null,
       compactionCount: s.compactionCount,
+      seenCompactionIds: [...s.seenCompactionIds],
       toolsSinceProgress: s.toolsSinceProgress,
       progressUpdatedAt: s.progressUpdatedAt ?? null,
       evolution: s.evolution.slice(-MAX_EVOLUTION_EVENTS).map((e) => {
@@ -1478,24 +1547,13 @@ export function createStuckTracker({
     const reached = Array.isArray(l?.reached) ? l.reached : [];
     const disproven = Array.isArray(l?.disproven) ? l.disproven : [];
     const attemptsSinceProgress = Number.isFinite(l?.attemptsSinceProgress) ? l.attemptsSinceProgress : 0;
-    const consecutiveFailedChecks = Number.isFinite(l?.consecutiveFailedChecks) ? l.consecutiveFailedChecks : 0;
     const totalAttempts = Number.isFinite(l?.totalAttempts) ? l.totalAttempts : 0;
     const gatedTargets = new Set(Array.isArray(l?.gatedTargets) ? l.gatedTargets : []);
-    const breakerTripsByTarget = new Map();
-    if (l?.breakerTripsByTarget && typeof l.breakerTripsByTarget === "object" && !Array.isArray(l.breakerTripsByTarget)) {
-      for (const [k, v] of Object.entries(l.breakerTripsByTarget)) {
-        if (typeof k === "string" && Number.isFinite(v) && v > 0) {
-          breakerTripsByTarget.set(k, v);
-        }
-      }
-    }
-    const gateCount = Number.isFinite(l?.gateCount) ? l.gateCount : gatedTargets.size;
-    const lastGateAt = Number.isFinite(l?.lastGateAt) ? l.lastGateAt : 0;
-    const cleanRoomRequired = Boolean(l?.cleanRoomRequired);
-    const cleanRoomVerifiedSinceArm = Boolean(l?.cleanRoomVerifiedSinceArm);
-    const lastCriticVerdict = typeof l?.lastCriticVerdict === "string" ? l.lastCriticVerdict : null;
-    const lastCriticNextCheck = typeof l?.lastCriticNextCheck === "string" ? l.lastCriticNextCheck : null;
     const compactionCount = Number.isFinite(l?.compactionCount) ? l.compactionCount : 0;
+    const seenCompactionIds = new Set(
+      Array.isArray(l?.seenCompactionIds) ? l.seenCompactionIds.filter((x) => typeof x === "string" && x) : [],
+    );
+    const migratedCompaction = !Array.isArray(l?.seenCompactionIds) && compactionCount > 0;
     const evolution = Array.isArray(l?.evolution) ? l.evolution.slice(-MAX_EVOLUTION_EVENTS) : [];
     const goal = typeof l?.goal === "string" && l.goal.trim() ? maskPrivateTags(l.goal.trim()) : null;
     const focus = typeof l?.focus === "string" && l.focus.trim() ? maskPrivateTags(l.focus.trim()) : null;
@@ -1510,55 +1568,27 @@ export function createStuckTracker({
       runSteps: 0,
       history: [],
       fixCycles: new Map(),
-      breakerTripsByTarget,
+      breakerTripsByTarget: new Map(),
       gatedTargets,
-      gateCount,
-      lastGateAt,
-      lastGateStep: 0,
-      lastCheckStep: 0,
-      cleanRoomRequired,
-      cleanRoomVerifiedSinceArm,
-      lastCriticVerdict,
-      lastCriticNextCheck,
+      gateCount: gatedTargets.size,
+      consecutiveCheckFailures: 0,
+      tmpAttemptsSinceProgress: 0,
       awaitingCheckTarget: null,
       pendingAttemptAfterEdit: false,
       compactionCount,
+      seenCompactionIds,
+      migratedCompaction,
       pendingCompactionNudge: false,
-      explorationChars: 0,
-      explorationFiles: new Set(),
-      consecutiveExploreCalls: 0,
-      consecutiveDirReads: 0,
-      dirWalkTipSent: false,
-      usedScout: false,
-      exploreTipSent: false,
       budgetCheckpointsSent: new Set(),
       editedFiles: new Set(),
       editCount: 0,
       diffTipSent: false,
-      tmpProbeFiles: new Set(),
       seqEditFile: null,
       seqEditCount: 0,
-      plainInspectCount: 0,
-      nativeToolTipCount: 0,
-      currentTurnReadOnlyCount: 0,
-      currentTurnOtherCount: 0,
-      serialReadOnlyTurns: 0,
-      serialTurnTipSent: false,
-      lastRunTargetKey: null,
-      inspectsSinceLastRun: 0,
-      inspectFollowedRunCounts: new Map(),
-      checkCommandTipSent: false,
-      toolsSinceProgressUpdate: 0,
       toolsSinceProgress,
       progressUpdatedAt,
-      promptPivotPendingProgress: false,
-      compactedSinceProgress: false,
       directives: loadPersistedDirectives(sessionID),
       activeCriticChildren: new Map(),
-      activeBackgroundShells: new Map(),
-      processedShellIDs: new Set(),
-      pendingBackgroundNudge: null,
-      memoryAddCount: 0,
       lastNudgeByType: Object.create(null),
       hasActivity: Boolean(l?.hasActivity),
       goal,
@@ -1568,7 +1598,6 @@ export function createStuckTracker({
       reached,
       disproven,
       attemptsSinceProgress,
-      consecutiveFailedChecks,
       totalAttempts,
       nextCheckpointAt:
         checkpointAttempts > 0
@@ -1619,22 +1648,13 @@ export function createStuckTracker({
       s.reached.length > 0 ||
       s.disproven.length > 0 ||
       s.gatedTargets.size > 0 ||
-      s.gateCount > 0 ||
-      s.breakerTripsByTarget.size > 0 ||
-      s.cleanRoomRequired ||
-      s.consecutiveFailedChecks > 0 ||
-      Boolean(s.lastCriticVerdict) ||
       s.compactionCount > 0 ||
       s.evolution.length > 0,
     );
     const openStep = s.steps.find((st) => st.status === "in_progress" || st.status === "pending");
     let checklistStale = false;
     if (openStep) {
-      if (
-        s.toolsSinceProgress >= 10 ||
-        (s.promptPivotPendingProgress && s.toolsSinceProgress >= 3) ||
-        (s.compactedSinceProgress && s.toolsSinceProgress >= 2)
-      ) {
+      if (s.toolsSinceProgress >= 10) {
         checklistStale = true;
       } else {
         const refTs = s.progressUpdatedAt ?? latestStepTimestamp(s.steps, s.plan.updatedAt);
@@ -1663,20 +1683,12 @@ export function createStuckTracker({
       reached: s.reached.map((r) => ({ ...r })),
       disproven: s.disproven.map((d) => ({ ...d })),
       attemptsSinceProgress: s.attemptsSinceProgress,
-      consecutiveFailedChecks: s.consecutiveFailedChecks,
       totalAttempts: s.totalAttempts,
       checkpointAttempts,
       alertAttempts,
       stopAttempts: resolvedStopAttempts,
       lastCheck: s.lastCheck ? { ...s.lastCheck } : null,
       gatedTargets: [...s.gatedTargets],
-      gateCount: s.gateCount,
-      maxGates: resolvedMaxGates,
-      cleanRoomRequired: Boolean(s.cleanRoomRequired),
-      cleanRoomVerifiedSinceArm: Boolean(s.cleanRoomVerifiedSinceArm),
-      activeCriticCount: s.activeCriticChildren.size,
-      lastCriticVerdict: s.lastCriticVerdict ?? null,
-      lastCriticNextCheck: s.lastCriticNextCheck ?? null,
       compactionCount: s.compactionCount,
       baselineDelta,
       evolution: s.evolution.map((e) => ({ ...e })),
@@ -1716,6 +1728,17 @@ export function createStuckTracker({
   function syncDirectivesFromMessages(sessionID, messages) {
     if (!sessionID || !Array.isArray(messages)) return;
     const s = getSession(sessionID);
+    const compactionKeys = extractCommittedCompactionKeys(messages);
+    for (const key of compactionKeys) {
+      if (s.seenCompactionIds.has(key)) continue;
+      s.seenCompactionIds.add(key);
+      if (s.migratedCompaction) {
+        s.migratedCompaction = false;
+        notifyStateChange(sessionID, s);
+      } else {
+        recordCompaction(sessionID);
+      }
+    }
     const compacted = hasCompactionMarker(messages);
     const userEntries = [];
     const seenIds = new Set();
@@ -1831,31 +1854,6 @@ export function createStuckTracker({
     }
   }
 
-  function isHardStopped(s) {
-    if (normalizedStopMode !== "gate") return false;
-    const hitAttempts = resolvedStopAttempts !== null && s.attemptsSinceProgress >= resolvedStopAttempts;
-    const hitGates = resolvedMaxGates > 0 && s.gateCount >= resolvedMaxGates;
-    return hitAttempts || hitGates;
-  }
-
-  function resetEscalationState(s) {
-    s.gatedTargets.clear();
-    s.breakerTripsByTarget.clear();
-    s.gateCount = 0;
-    s.lastGateAt = 0;
-    s.lastGateStep = 0;
-    s.cleanRoomRequired = false;
-    s.cleanRoomVerifiedSinceArm = false;
-    s.lastCriticVerdict = null;
-    s.lastCriticNextCheck = null;
-    s.attemptsSinceProgress = 0;
-    s.consecutiveFailedChecks = 0;
-    s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
-    s.alertAttemptsFired = false;
-    s.stopBudgetNudged = false;
-    delete s.lastNudgeByType.circuit_breaker;
-  }
-
   function onUserPrompt(sessionID, text = "", { id = null, displayText = null } = {}) {
     if (!sessionID) return;
     const hasSession = sessions.has(sessionID);
@@ -1869,37 +1867,20 @@ export function createStuckTracker({
     s.runSteps = 0;
     s.budgetCheckpointsSent.clear();
     s.awaitingCheckTarget = null;
-    resetEscalationState(s);
-    s.usedScout = false;
-    s.exploreTipSent = false;
-    s.explorationChars = 0;
-    s.explorationFiles.clear();
-    s.consecutiveExploreCalls = 0;
-    s.consecutiveDirReads = 0;
-    s.dirWalkTipSent = false;
-    s.tmpProbeFiles.clear();
+    s.gatedTargets.clear();
+    s.breakerTripsByTarget.clear();
+    s.consecutiveCheckFailures = 0;
     s.seqEditFile = null;
     s.seqEditCount = 0;
-    s.plainInspectCount = 0;
-    s.nativeToolTipCount = 0;
     delete s.lastNudgeByType.repeated_errors;
     delete s.lastNudgeByType.loop;
     delete s.lastNudgeByType.empty_diag;
-    delete s.lastNudgeByType.probe_churn_tip;
-    delete s.lastNudgeByType.micro_edit_tip;
-    delete s.lastNudgeByType.sqlite_wal_tip;
-    delete s.lastNudgeByType.noop_execute_wait_tip;
-    delete s.lastNudgeByType.session_failure_streak_tip;
-    s.memoryAddCount = 0;
-    s.stopBudgetNudged = false;
     s.pendingAttemptAfterEdit = false;
-    s.currentTurnReadOnlyCount = 0;
-    s.currentTurnOtherCount = 0;
-    s.serialReadOnlyTurns = 0;
-    if (s.steps.some((st) => st.status === "in_progress" || st.status === "pending")) {
-      s.promptPivotPendingProgress = true;
-      s.toolsSinceProgressUpdate = 0;
-    }
+    s.stopBudgetNudged = false;
+    s.attemptsSinceProgress = 0;
+    s.tmpAttemptsSinceProgress = 0;
+    s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
+    s.alertAttemptsFired = false;
     const appended = appendDirective(s, sessionID, effectiveText, id);
     if (hasSession && (hasText || appended)) {
       notifyStateChange(sessionID, s, { persist: s.hasActivity || s.totalAttempts > 0 || s.plan.milestones.length > 0 });
@@ -1910,37 +1891,16 @@ export function createStuckTracker({
     if (!sessionID) return;
     const s = getSession(sessionID);
     s.compactionCount += 1;
-    s.explorationChars = 0;
-    s.explorationFiles.clear();
-    s.consecutiveExploreCalls = 0;
-    s.exploreTipSent = false;
     if (s.compactionCount >= 2) {
       s.pendingCompactionNudge = true;
-    }
-    if (s.steps.some((st) => st.status === "in_progress" || st.status === "pending")) {
-      s.compactedSinceProgress = true;
     }
     pushEvolution(s, "compaction", `Compaction #${s.compactionCount}`);
     notifyStateChange(sessionID, s);
   }
 
-  function onTurnBoundary(sessionID) {
-    if (!sessionID) return;
-    const s = sessions.get(sessionID);
-    if (!s) return;
-    const total = s.currentTurnReadOnlyCount + s.currentTurnOtherCount;
-    if (s.currentTurnReadOnlyCount === 1 && s.currentTurnOtherCount === 0) {
-      s.serialReadOnlyTurns += 1;
-    } else if (total > 0) {
-      s.serialReadOnlyTurns = 0;
-    }
-    s.currentTurnReadOnlyCount = 0;
-    s.currentTurnOtherCount = 0;
-  }
-
   function buildCheckinNote(s, sessionID) {
     const lines = [
-      `[debug-guard] Progress check-in: ${s.attemptsSinceProgress} attempt(s) since last milestone (${s.totalAttempts} total; ${s.disproven.length} disproven).`,
+      `[helm] Progress check-in: ${s.attemptsSinceProgress} attempt(s) since last milestone (${s.totalAttempts} total; ${s.disproven.length} disproven).`,
     ];
     const lastReached = s.reached.length > 0 ? s.reached[s.reached.length - 1] : null;
     if (lastReached) {
@@ -1955,7 +1915,13 @@ export function createStuckTracker({
       const latest = dirs[dirs.length - 1].replace(/\s+/g, " ").slice(0, 120);
       lines.push(`Pinned constraint (${dirs.length} total): ${latest}`);
     }
-    lines.push("You stay free to keep debugging, pivot, revert, or consult `critic`.");
+    lines.push(
+      'Stop iterating the same approach: invoke `critic` or `analyst` with raw primary evidence to challenge your assumptions, record what was disproven via `progress({ action: "disproven", ... })`, or pivot to another requirement.',
+    );
+    const hasOpenStep = s.steps.some((st) => st.status === "in_progress" || st.status === "pending");
+    if (hasOpenStep && s.toolsSinceProgress >= 10) {
+      lines.push("Also refresh your stale checklist via progress({ focus, steps }).");
+    }
     return lines.join("\n");
   }
 
@@ -2008,19 +1974,18 @@ export function createStuckTracker({
       snapshotSha: snap?.snapshotSha ?? null,
       diffStat: snap?.diffStat ? maskPrivateTags(snap.diffStat) : null,
     };
-    const hardStoppedBefore = isHardStopped(s);
     s.reached.push(entry);
-    const lastCheckTs = s.lastCheck?.ts ? Date.parse(s.lastCheck.ts) : NaN;
-    const hasFreshCheckPass = Boolean(
-      s.lastCheck?.passed &&
-        ((Number.isFinite(lastCheckTs) && lastCheckTs > s.lastGateAt) ||
-          (s.lastCheckStep > s.lastGateStep)),
-    );
-    if (!hardStoppedBefore && hasFreshCheckPass) {
-      s.fixCycles.clear();
-      s.awaitingCheckTarget = null;
-      resetEscalationState(s);
-    }
+    s.attemptsSinceProgress = 0;
+    s.tmpAttemptsSinceProgress = 0;
+    s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
+    s.alertAttemptsFired = false;
+    s.stopBudgetNudged = false;
+    s.fixCycles.clear();
+    s.breakerTripsByTarget.clear();
+    s.gatedTargets.clear();
+    s.consecutiveCheckFailures = 0;
+    s.awaitingCheckTarget = null;
+    delete s.lastNudgeByType.circuit_breaker;
     pushEvolution(s, "milestone", `Reached: ${milestone}`, evidence || undefined);
     onEvent?.("progress_reached", {
       sessionID,
@@ -2083,11 +2048,8 @@ export function createStuckTracker({
         }
       }
       if (changed) {
-        s.toolsSinceProgressUpdate = 0;
         s.toolsSinceProgress = 0;
         s.progressUpdatedAt = nowIso();
-        s.promptPivotPendingProgress = false;
-        s.compactedSinceProgress = false;
         s.hasActivity = true;
         notifyStateChange(sessionID, s);
       }
@@ -2118,11 +2080,8 @@ export function createStuckTracker({
         status: idx === 0 ? "in_progress" : "pending",
         updatedAt: tsNow,
       }));
-      s.toolsSinceProgressUpdate = 0;
       s.toolsSinceProgress = 0;
       s.progressUpdatedAt = tsNow;
-      s.promptPivotPendingProgress = false;
-      s.compactedSinceProgress = false;
       s.hasActivity = true;
       pushEvolution(s, "milestone", `Plan updated (${milestones.length} milestone(s))`, check ?? undefined);
       notifyStateChange(sessionID, s);
@@ -2168,11 +2127,8 @@ export function createStuckTracker({
       }
       const added = applyMilestoneReached(s, sessionID, milestone, evidence, workDir);
       if (added || stepsSynced) {
-        s.toolsSinceProgressUpdate = 0;
         s.toolsSinceProgress = 0;
         s.progressUpdatedAt = tsNow;
-        s.promptPivotPendingProgress = false;
-        s.compactedSinceProgress = false;
         notifyStateChange(sessionID, s);
       }
       return formatProgressSummary(sessionID, s);
@@ -2181,54 +2137,27 @@ export function createStuckTracker({
     if (action === "disproven") {
       const hypothesis = maskPrivateTags(String(args.hypothesis ?? "").trim());
       const evidence = maskPrivateTags(String(args.evidence ?? "").trim());
-      const source = maskPrivateTags(String(args.source ?? "").trim());
-      let cleanRoomBlocked = false;
       if (hypothesis) {
         const norm = hypothesis.toLowerCase();
         if (!s.disproven.some((d) => d.hypothesis.trim().toLowerCase() === norm)) {
-          const entry = { hypothesis, evidence, ts: nowIso() };
-          if (source) entry.source = source;
-          s.disproven.push(entry);
+          s.disproven.push({ hypothesis, evidence, ts: nowIso() });
         }
-        s.lastCriticVerdict = null;
-        s.lastCriticNextCheck = null;
-        if (s.cleanRoomRequired && !s.cleanRoomVerifiedSinceArm) {
-          cleanRoomBlocked = true;
-        } else {
-          // Unlocks soft-gate and resets per-target trip counts (6/12/18/24 spacing) without resetting gateCount or attemptsSinceProgress.
-          s.fixCycles.clear();
-          s.breakerTripsByTarget.clear();
-          s.gatedTargets.clear();
-          s.awaitingCheckTarget = null;
-          delete s.lastNudgeByType.circuit_breaker;
-        }
+        // Unlocks soft-gate without resetting attemptsSinceProgress.
+        s.fixCycles.clear();
+        s.breakerTripsByTarget.clear();
+        s.gatedTargets.clear();
+        s.consecutiveCheckFailures = 0;
+        s.tmpAttemptsSinceProgress = 0;
+        s.awaitingCheckTarget = null;
+        delete s.lastNudgeByType.circuit_breaker;
         pushEvolution(s, "disproven", `Disproven: ${hypothesis}`, evidence || undefined);
-        onEvent?.("progress_disproven", { sessionID, hypothesis, ...(source ? { source } : {}) });
+        onEvent?.("progress_disproven", { sessionID, hypothesis });
         notifyStateChange(sessionID, s);
       }
-      const notes = [];
-      if (cleanRoomBlocked) {
-        notes.push(
-          "[debug-guard] Clean-Room Reset is active: disproven entry recorded, but gated files stay locked until you run a fresh `critic` or `analyst` subagent to verify against primary sources.",
-        );
-      }
-      if (source) {
-        notes.push(
-          `[debug-guard] Retraction reminder: mark [RETRACTED] or correct "${source}" (and call memory({ mode: "forget" }) if stored in opencode-mem).`,
-        );
-      }
-      const baseSummary = formatProgressSummary(sessionID, s);
-      return notes.length > 0 ? `${baseSummary}\n\n${notes.join("\n")}` : baseSummary;
+      return formatProgressSummary(sessionID, s);
     }
 
     return formatProgressSummary(sessionID, s);
-  }
-
-  function isCleanRoomRequired(sessionID) {
-    if (!sessionID) return false;
-    const s = sessions.get(sessionID);
-    if (s) return Boolean(s.cleanRoomRequired);
-    return Boolean(loadPersistedLedger(sessionID)?.cleanRoomRequired);
   }
 
   function getDisprovenHypotheses(sessionID) {
@@ -2236,17 +2165,11 @@ export function createStuckTracker({
     const s = sessions.get(sessionID);
     const list = s ? s.disproven : (loadPersistedLedger(sessionID)?.disproven ?? []);
     if (!Array.isArray(list)) return [];
-    return list.map((d) => {
-      const out = {
-        hypothesis: maskPrivateTags(String(d?.hypothesis ?? "")),
-        evidence: maskPrivateTags(String(d?.evidence ?? "")),
-        ts: d?.ts ?? null,
-      };
-      if (typeof d?.source === "string" && d.source.trim()) {
-        out.source = maskPrivateTags(d.source.trim());
-      }
-      return out;
-    });
+    return list.map((d) => ({
+      hypothesis: maskPrivateTags(String(d?.hypothesis ?? "")),
+      evidence: maskPrivateTags(String(d?.evidence ?? "")),
+      ts: d?.ts ?? null,
+    }));
   }
 
   function getCompactionLedgerSection(sessionID) {
@@ -2290,8 +2213,7 @@ export function createStuckTracker({
       lines.push("- Disproven hypotheses:");
       for (const d of state.disproven) {
         const ev = d.evidence ? ` — ${maskPrivateTags(d.evidence)}` : "";
-        const src = d.source ? ` [source: ${maskPrivateTags(d.source)}]` : "";
-        lines.push(`  - ${maskPrivateTags(d.hypothesis)}${ev}${src}`);
+        lines.push(`  - ${maskPrivateTags(d.hypothesis)}${ev}`);
       }
     }
     return lines.join("\n");
@@ -2307,434 +2229,56 @@ export function createStuckTracker({
     s.lastNudgeByType[type] = s.step;
   }
 
-  function noteCriticLaunch(sessionID) {
-    if (sessionID) latestCriticLaunchParent = sessionID;
-  }
-
-  function linkCriticChild(parentSessionID, childID) {
-    if (parentSessionID && childID) {
-      childToParent.set(String(childID), parentSessionID);
-    }
-  }
-
-  function recordCriticVerdict({ sessionID = null, childID = null, agent = null, verdict, nextCheck = null } = {}) {
-    const childKey = childID ? String(childID) : null;
-    const isRegisteredChild = Boolean(childKey && childToParent.has(childKey));
-    const isCriticAgent = typeof agent === "string" && agent.trim().toLowerCase() === "critic";
-    if (!isRegisteredChild && !isCriticAgent) {
-      return {
-        accepted: false,
-        error: "[debug-guard] critic_verdict can only be called by an active critic subagent session.",
-      };
-    }
-    if (childKey && (criticVerdictsByChild.has(childKey) || consumedCriticChildren.has(childKey))) {
-      return {
-        accepted: false,
-        error: "[debug-guard] critic_verdict already recorded for this critic child.",
-      };
-    }
-    const targetSession = sessionID ?? (childKey ? childToParent.get(childKey) : null) ?? latestCriticLaunchParent;
-    if (childKey && targetSession && childKey === String(targetSession)) {
-      return {
-        accepted: false,
-        error: "[debug-guard] critic_verdict cannot be called on the parent session itself.",
-      };
-    }
-    const raw = String(verdict ?? "").trim().toUpperCase();
-    const normVerdict = raw === "PASS" || raw === "REFUTED" || raw === "INCOMPLETE" ? raw : "INCOMPLETE";
-    const normNext = typeof nextCheck === "string" && nextCheck.trim() ? maskPrivateTags(nextCheck.trim()) : null;
-    const entry = { verdict: normVerdict, nextCheck: normNext, ts: nowFn() };
-    if (childKey) {
-      criticVerdictsByChild.set(childKey, entry);
-    }
-    if (targetSession) {
-      const s = sessions.get(targetSession) ?? getSession(targetSession);
-      s.pendingCriticVerdict = entry;
-    }
-    return { accepted: true, ...entry };
-  }
-
-  function applyCriticVerdictInternal(s, sessionID, childID = null) {
-    s.fixCycles.clear();
-    s.awaitingCheckTarget = null;
-    delete s.lastNudgeByType.probe_churn_tip;
-    delete s.lastNudgeByType.micro_edit_tip;
-    s.editedFiles.clear();
-    s.editCount = 0;
-    s.diffTipSent = false;
-    s.tmpProbeFiles.clear();
-    s.seqEditFile = null;
-    s.seqEditCount = 0;
-    if (s.cleanRoomRequired) {
-      s.cleanRoomVerifiedSinceArm = true;
-    }
-    const recorded =
-      (childID ? criticVerdictsByChild.get(String(childID)) : null) ??
-      s.pendingCriticVerdict ??
-      null;
-    if (childID) {
-      criticVerdictsByChild.delete(String(childID));
-      consumedCriticChildren.add(String(childID));
-    }
-    s.pendingCriticVerdict = null;
-
-    if (!recorded) {
-      if (s.gatedTargets.size === 0) {
-        s.lastCriticVerdict = null;
-        s.lastCriticNextCheck = null;
-        pushEvolution(s, "critic", "Invoked critic subagent (no verdict)");
-        return null;
-      }
-      s.lastCriticVerdict = "INCOMPLETE";
-      s.lastCriticNextCheck = null;
-      pushEvolution(s, "critic", "Critic finished without critic_verdict tool");
-      onEvent?.("critic_verdict_blocked", { sessionID, verdict: "INCOMPLETE", nextCheck: null });
-      return (
-        "[debug-guard] Critic finished without calling `critic_verdict` — gated files remain locked. " +
-        "Call `progress({ action: \"disproven\", hypothesis, evidence, source })` or re-run `critic` with `critic_verdict({ verdict: \"PASS\" })`."
-      );
-    }
-
-    const { verdict, nextCheck } = recorded;
-    s.lastCriticVerdict = verdict;
-    s.lastCriticNextCheck = nextCheck;
-    if (verdict === "PASS") {
-      if (s.gatedTargets.size > 0) {
-        s.breakerTripsByTarget.clear();
-      }
-      s.consecutiveFailedChecks = 0;
-      s.gatedTargets.clear();
-      s.pendingCriticVerdictNudge = null;
-      delete s.lastNudgeByType.circuit_breaker;
-      pushEvolution(s, "critic", "Critic verdict: PASS");
-      return null;
-    }
-    pushEvolution(s, "critic", `Critic verdict: ${verdict}`, nextCheck || undefined);
-    onEvent?.("critic_verdict_blocked", { sessionID, verdict, nextCheck });
-    const nextCheckNote = nextCheck ? ` Required Next Check: ${nextCheck}` : "";
-    return (
-      `[debug-guard] Critic returned VERDICT: ${verdict} — gated files remain locked.${nextCheckNote} ` +
-      "Call `progress({ action: \"disproven\", hypothesis, evidence, source })` to record the falsified premise before editing again."
-    );
-  }
-
-  function applyCriticVerdict(sessionID, childID = null) {
-    if (!sessionID) return null;
-    if (childID) clearActiveCriticChild(sessionID, childID);
-    const s = sessions.get(sessionID) ?? getSession(sessionID);
-    const nudge = applyCriticVerdictInternal(s, sessionID, childID);
-    if (nudge) {
-      s.pendingCriticVerdictNudge = nudge;
-    }
-    notifyStateChange(sessionID, s);
-    return nudge;
-  }
-
-  function applyShellCheckOutcome(s, { cmd, trimmed, numericExit, isError, countAttempt, target }) {
-    const isCheckRun = !isPlainFileInspectShell(cmd);
-    if (!isCheckRun) {
-      return { isCheckRun: false, isCheckFailure: false, isCheckPass: false, suppressed: false, mutated: false };
-    }
-    const isCheckFailure =
-      isError || (numericExit !== null && numericExit !== 0) || CHECK_FAILURE_RE.test(trimmed);
-    const declaredCheck = s.plan?.check ?? null;
-    const suppressed = outputSuppressed(cmd);
-    const cmdVerb = extractVerb(cmd).verb;
-    const nonExecCheck = NON_EXEC_CHECK_RE.test(cmd);
-    const allowPassFromCmd = !suppressed && !nonExecCheck && (!cmdVerb || !NON_RUNNER_VERBS.has(cmdVerb));
-    const isCheckPass =
-      !isCheckFailure &&
-      allowPassFromCmd &&
-      (declaredCheck
-        ? matchesDeclaredCheck(cmd, declaredCheck) || CHECK_PASS_CMD_RE.test(cmd)
-        : CHECK_PASS_CMD_RE.test(cmd) || (target && runsEditedTarget(cmd, target)));
-
-    let mutated = false;
-    if (countAttempt) {
-      s.totalAttempts += 1;
-      if (isCheckFailure || suppressed) {
-        s.attemptsSinceProgress += 1;
-      } else if (isCheckPass || (numericExit === 0 && allowPassFromCmd)) {
-        s.attemptsSinceProgress = 0;
-        s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
-        s.alertAttemptsFired = false;
-        s.stopBudgetNudged = false;
-      }
-      pushEvolution(s, "attempt", `Attempt #${s.totalAttempts}: ${cmd.trim().slice(0, 80)}`);
-      mutated = true;
-    }
-
-    if (isCheckPass || isCheckFailure || (declaredCheck && matchesDeclaredCheck(cmd, declaredCheck))) {
-      const passed = !isCheckFailure && isCheckPass;
-      if (passed) s.lastCheckStep = s.step;
-      s.lastCheck = {
-        command: maskPrivateTags(cmd.trim()).slice(0, 200),
-        passed,
-        exitCode: numericExit ?? (isError || isCheckFailure ? 1 : 0),
-        ts: nowIso(),
-      };
-      pushEvolution(
-        s,
-        passed ? "check_pass" : "check_fail",
-        `${passed ? "Check passed" : "Check failed"}: ${cmd.trim().slice(0, 80)}`,
-      );
-      mutated = true;
-    }
-
-    if (declaredCheck && !isCheckFailure && matchesDeclaredCheck(cmd, declaredCheck) && allowPassFromCmd) {
-      resetEscalationState(s);
-      s.awaitingCheckTarget = null;
-      mutated = true;
-    } else if (isCheckPass || (numericExit === 0 && allowPassFromCmd)) {
-      s.attemptsSinceProgress = 0;
-      s.consecutiveFailedChecks = 0;
-      s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
-      s.alertAttemptsFired = false;
-      s.stopBudgetNudged = false;
-      mutated = true;
-    }
-
-    if (target && isCheckFailure) {
-      s.fixCycles.set(target, (s.fixCycles.get(target) ?? 0) + 1);
-      if (isWorkspaceEditTarget(target)) {
-        s.consecutiveFailedChecks += 1;
-      }
-      if (s.awaitingCheckTarget === target) s.awaitingCheckTarget = null;
-      mutated = true;
-    } else if (target && isCheckPass) {
-      s.fixCycles.delete(target);
-      if (s.awaitingCheckTarget === target) s.awaitingCheckTarget = null;
-      mutated = true;
-    }
-
-    return { isCheckRun, isCheckFailure, isCheckPass, suppressed, mutated };
-  }
-
-  function evaluateSessionFailureStreak(s, sessionID, target) {
-    const n = s.consecutiveFailedChecks;
-    if (n < 6) return { gated: false, mutated: false, message: null };
-    let mutated = false;
-    let message = null;
-    if (n >= 10 && !s.cleanRoomRequired) {
-      s.cleanRoomRequired = true;
-      s.cleanRoomVerifiedSinceArm = false;
-      mutated = true;
-      onEvent?.("clean_room_reset_armed", { sessionID, gateCount: s.gateCount, consecutiveFailedChecks: n });
-    }
-    if (n >= 12 && target && isWorkspaceEditTarget(target) && !s.gatedTargets.has(target)) {
-      s.gateCount += 1;
-      s.lastGateAt = nowFn();
-      s.lastGateStep = s.step;
-      s.gatedTargets.add(target);
-      s.consecutiveFailedChecks = 0;
-      mutated = true;
-      pushEvolution(s, "gate", `Gated ${path.basename(target)} (${n} consecutive failed checks across edits)`);
-      onEvent?.("circuit_breaker_gate", {
-        sessionID,
-        target: path.basename(target),
-        reason: "cross_file_streak",
-        consecutiveFailedChecks: n,
-        gateMode: normalizedGateMode,
-        gateCount: s.gateCount,
-      });
-      if (resolvedMaxGates > 0 && s.gateCount >= resolvedMaxGates) {
-        onEvent?.("max_gates_reached", { sessionID, gateCount: s.gateCount, maxGates: resolvedMaxGates });
-      }
-      const thirdGateNote = s.gateCount >= 3 ? `\n\n${buildCheckinNote(s, sessionID)}` : "";
-      message =
-        `[debug-guard] ${n} consecutive failed workspace checks across edits — gated "${path.basename(target)}" (Gate #${s.gateCount}). ` +
-        `Clean-Room Reset is armed: run a fresh \`critic\` (calling \`critic_verdict\`) or \`analyst\` on primary evidence and log \`progress({ action: "disproven", hypothesis, evidence, source })\` before editing again.${thirdGateNote}`;
-      return { gated: true, mutated, message };
-    }
-    if (canNudge(s, "session_failure_streak_tip", 5)) {
-      markNudged(s, "session_failure_streak_tip");
-      onEvent?.("session_failure_streak_tip", { sessionID, consecutiveFailedChecks: n });
-      const cleanRoomLine =
-        s.cleanRoomRequired && !s.cleanRoomVerifiedSinceArm
-          ? " Clean-Room Reset is armed: treat derived specs/summaries as unverified."
-          : "";
-      message =
-        `[debug-guard] ${n} consecutive failed checks across edits with no passing check — record ruled-out causes via \`progress({ action: "disproven", hypothesis, evidence, source })\` and consult fresh-context \`critic\` before writing another probe.${cleanRoomLine}`;
-    }
-    return { gated: false, mutated, message };
-  }
-
-  function evaluateFixCycleGates(s, sessionID) {
-    const newlyGated = [];
-    let hitThirdGate = false;
-    let mutated = false;
-    for (const [k, v] of s.fixCycles) {
-      if (v >= 3) {
-        s.fixCycles.delete(k);
-        if (isWorkspaceEditTarget(k)) {
-          const trips = (s.breakerTripsByTarget.get(k) ?? 0) + 1;
-          s.breakerTripsByTarget.set(k, trips);
-          if (trips >= 2) {
-            if (!s.gatedTargets.has(k)) {
-              s.gateCount += 1;
-              s.lastGateAt = nowFn();
-              s.lastGateStep = s.step;
-              if (s.gateCount >= 3) hitThirdGate = true;
-            }
-            s.gatedTargets.add(k);
-            newlyGated.push(path.basename(k));
-            pushEvolution(s, "gate", `Gated ${path.basename(k)} (mode: ${normalizedGateMode})`);
-            mutated = true;
-            onEvent?.("circuit_breaker_gate", {
-              sessionID,
-              target: path.basename(k),
-              trips,
-              gateMode: normalizedGateMode,
-              gateCount: s.gateCount,
-            });
-            if (s.gateCount >= 2 && !s.cleanRoomRequired) {
-              s.cleanRoomRequired = true;
-              s.cleanRoomVerifiedSinceArm = false;
-              onEvent?.("clean_room_reset_armed", { sessionID, gateCount: s.gateCount });
-            }
-            if (resolvedMaxGates > 0 && s.gateCount >= resolvedMaxGates) {
-              onEvent?.("max_gates_reached", { sessionID, gateCount: s.gateCount, maxGates: resolvedMaxGates });
-            }
-          }
-        }
-      }
-    }
-    const cleanRoomNote = s.cleanRoomRequired && !s.cleanRoomVerifiedSinceArm
-      ? ` Clean-Room Reset armed (Gate #${s.gateCount}): run a fresh \`critic\` or \`analyst\` first to quarantine derived docs/memories before \`progress(disproven)\` can unlock.`
-      : "";
-    const gateNotice = newlyGated.length
-      ? normalizedGateMode === "advisory"
-        ? ` (Advisory: "${newlyGated.join('", "')}" hit 2+ 3-strikes trips — consider \`critic\`, \`progress(disproven)\`, or a user check-in.)`
-        : ` Edits to "${newlyGated.join('", "')}" are now temporarily gated until you log \`progress({ action: "disproven", ... })\`, invoke \`critic\` calling \`critic_verdict({ verdict: "PASS" })\`, pass the declared check / \`progress({ action: "reached", ... })\`, or get a reply from the user.${cleanRoomNote}`
-      : "";
-    const thirdGateNote = hitThirdGate ? `\n\n${buildCheckinNote(s, sessionID)}` : "";
-    const breakerMessage =
-      "[debug-guard] 3-strikes circuit breaker: stop patching and do NOT rationalize residual symptoms. " +
-      "List disproven hypotheses plus 2 competing hypotheses in a different subsystem/layer, " +
-      `or hand off only (symptom + raw evidence + disproven list) to the fresh-context critic subagent or ask the user.${gateNotice}${thirdGateNote}`;
-    return { mutated, breakerMessage };
-  }
-
-  function registerBackgroundShell(sessionID, shellID, command = "") {
-    if (!sessionID || !shellID) return;
-    const s = getSession(sessionID);
-    s.activeBackgroundShells.set(String(shellID), {
-      command: String(command ?? ""),
-      target: s.awaitingCheckTarget ?? null,
-      countAttempt: Boolean(s.pendingAttemptAfterEdit),
-      warnedStaleEdit: false,
-    });
-    s.pendingAttemptAfterEdit = false;
-    s.awaitingCheckTarget = null;
-  }
-
-  function recordBackgroundShellComplete(sessionID, { shellID, state = "completed", exitCode = null, text = "" } = {}) {
-    if (!sessionID || !shellID) return null;
-    const s = getSession(sessionID);
-    const id = String(shellID);
-    if (s.processedShellIDs.has(id)) return null;
-    s.processedShellIDs.add(id);
-    if (s.processedShellIDs.size > 200) {
-      const oldest = s.processedShellIDs.values().next().value;
-      s.processedShellIDs.delete(oldest);
-    }
-    const entry = s.activeBackgroundShells.get(id);
-    s.activeBackgroundShells.delete(id);
-    if (!entry) return null;
-
-    const numericExit = typeof exitCode === "number" && Number.isFinite(exitCode) ? exitCode : null;
-    const isError = state !== "completed";
-    const trimmed = typeof text === "string" ? text.trim() : "";
-    const outcome = applyShellCheckOutcome(s, {
-      cmd: entry.command,
-      trimmed,
-      numericExit,
-      isError,
-      countAttempt: entry.countAttempt,
-      target: entry.target,
-    });
-    let stateMutated = outcome.mutated;
-    const maxTargetCycles = Math.max(0, ...s.fixCycles.values());
-    if (maxTargetCycles >= 3 && canNudge(s, "circuit_breaker", 5)) {
-      markNudged(s, "circuit_breaker");
-      const gateRes = evaluateFixCycleGates(s, sessionID);
-      if (gateRes.mutated) stateMutated = true;
-      s.pendingBackgroundNudge = gateRes.breakerMessage;
-    } else if (outcome.isCheckFailure) {
-      const streakRes = evaluateSessionFailureStreak(s, sessionID, entry.target);
-      if (streakRes.mutated) stateMutated = true;
-      if (streakRes.message) s.pendingBackgroundNudge = streakRes.message;
-    }
-    if (stateMutated) notifyStateChange(sessionID, s);
-    return s.pendingBackgroundNudge;
-  }
-
-  function recordToolAfter({
-    sessionID,
-    agent = null,
-    tool,
-    input,
-    status,
-    text,
-    errorMessage,
-    background = false,
-    childID = null,
-    exitCode = null,
-    timedOut = false,
-    executeToolCallsCount = null,
-  }) {
+  function recordToolAfter({ sessionID, agent = null, tool, input, status, text, errorMessage }) {
     if (!sessionID) return null;
     const s = getSession(sessionID);
     s.step += 1;
     s.runSteps += 1;
 
+    const trimmed = typeof text === "string" ? text.trim() : "";
     const subKind = status === "completed" ? getSubagentKind(tool, input) : null;
-    let stateMutated = false;
-    let criticVerdictNudge = null;
-    if (subKind === "critic") {
-      if (background) {
-        pushEvolution(s, "critic", "Launched critic subagent (background)");
-        stateMutated = true;
-      } else {
-        criticVerdictNudge = applyCriticVerdictInternal(s, sessionID, childID);
-        stateMutated = true;
-      }
-    } else if (subKind === "analyst") {
-      s.usedScout = true;
+    const isAdvisorConsult =
+      status === "completed" && tool === "antigravity" && !trimmed.startsWith("Antigravity advisor failed:");
+    const resetAnalysisGates = () => {
       s.fixCycles.clear();
+      s.breakerTripsByTarget.clear();
+      s.gatedTargets.clear();
+      s.consecutiveCheckFailures = 0;
+      s.tmpAttemptsSinceProgress = 0;
       s.awaitingCheckTarget = null;
-      s.explorationChars = 0;
-      s.explorationFiles.clear();
-      s.consecutiveExploreCalls = 0;
-      delete s.lastNudgeByType.probe_churn_tip;
+      delete s.lastNudgeByType.circuit_breaker;
       delete s.lastNudgeByType.micro_edit_tip;
-      s.tmpProbeFiles.clear();
       s.seqEditFile = null;
       s.seqEditCount = 0;
-      if (s.cleanRoomRequired) {
-        s.cleanRoomVerifiedSinceArm = true;
-      }
+    };
+    let stateMutated = false;
+    if (subKind === "critic") {
+      resetAnalysisGates();
+      s.editedFiles.clear();
+      s.editCount = 0;
+      s.diffTipSent = false;
+      pushEvolution(s, "critic", "Invoked critic subagent");
+      stateMutated = true;
+    } else if (subKind === "analyst") {
+      resetAnalysisGates();
       pushEvolution(s, "analyst", "Invoked analyst subagent");
       stateMutated = true;
-    } else if (subKind === "explore" || subKind === "general") {
-      s.usedScout = true;
-      s.explorationChars = 0;
-      s.explorationFiles.clear();
-      s.consecutiveExploreCalls = 0;
+    } else if (isAdvisorConsult) {
+      resetAnalysisGates();
+      pushEvolution(s, "advisor", "Consulted Antigravity advisor");
+      stateMutated = true;
     }
 
     let compactionNote = null;
     if (s.pendingCompactionNudge && status === "completed") {
       s.pendingCompactionNudge = false;
       compactionNote =
-        `[debug-guard] Session has auto-compacted ${s.compactionCount}x. ` +
+        `[helm] Session has auto-compacted ${s.compactionCount}x. ` +
         "Re-anchor on the latest user goal and verified facts; persist critical findings via the memory tool if needed, and keep working unless genuinely blocked (only suggest a fresh session to the user when you next pause if context is drifting).";
     }
 
     const sig = `${tool}:${normalizeInput(tool, input)}`;
-    const numericExit = typeof exitCode === "number" && Number.isFinite(exitCode) ? exitCode : null;
-    const isError = status === "error" || Boolean(timedOut);
-    const trimmed = typeof text === "string" ? text.trim() : "";
+    const isError = status === "error";
     const isEmpty = !isError && trimmed.length === 0;
     const isEmptyDiag = tool === "shell" && isEmpty && isDiagnosticShellCommand(input);
     const fixTarget = getFixTarget(tool, input);
@@ -2743,51 +2287,6 @@ export function createStuckTracker({
 
     const extraTips = [];
     const isReadOnlySubagent = READ_ONLY_AGENTS.has(agent);
-    const isSmallDirRead =
-      tool === "read" && /^Read directory\b/.test(trimmed) && trimmed.length < 4000;
-    if (status === "completed" && !isError && !isReadOnlySubagent) {
-      if (isSmallDirRead) {
-        s.consecutiveDirReads += 1;
-        if (s.consecutiveDirReads >= 3 && !s.dirWalkTipSent) {
-          s.dirWalkTipSent = true;
-          onEvent?.("dir_walk_tip", { sessionID, count: s.consecutiveDirReads });
-          extraTips.push(
-            "[debug-guard] Tip: you walked 3+ directories one by one via `read` — use `glob` (e.g. `**/*keyword*`) to locate target files in a single call.",
-          );
-        }
-      } else {
-        s.consecutiveDirReads = 0;
-        if (tool === "edit" || tool === "write" || tool === "patch" || tool === "multiedit") {
-          s.consecutiveExploreCalls = 0;
-        } else if ((tool === "read" || tool === "grep" || tool === "glob") && trimmed.length > 0) {
-          s.consecutiveExploreCalls += 1;
-          const fp = input && typeof input === "object" ? input.filePath ?? input.path : null;
-          if (typeof fp === "string" && fp) s.explorationFiles.add(fp);
-        }
-      }
-      if (tool === "read" || tool === "grep" || tool === "shell") {
-        s.explorationChars += trimmed.length;
-      }
-      if (!s.usedScout && !s.exploreTipSent) {
-        const hitVolume =
-          (tool === "read" || tool === "grep" || tool === "shell") &&
-          (trimmed.length >= 16000 || s.explorationChars >= 32000);
-        const hitBreadth = s.explorationFiles.size >= 5 || s.consecutiveExploreCalls >= 6;
-        if (hitVolume || hitBreadth) {
-          s.exploreTipSent = true;
-          onEvent?.("explore_tip", {
-            sessionID,
-            chars: s.explorationChars,
-            lastChars: trimmed.length,
-            files: s.explorationFiles.size,
-            calls: s.consecutiveExploreCalls,
-          });
-          extraTips.push(
-            `[debug-guard] Tip: you are doing broad or heavy exploration inline — delegate multi-file searches or large log/file mining to the \`explore\` subagent (fast scout), or deep/ambiguous investigation to \`analyst\` (deep read-only investigator) (up to ${maxParallelSubagents} in parallel) to keep the main context lean.`,
-          );
-        }
-      }
-    }
 
     const budgetThresholds = status === "completed" ? SUBAGENT_BUDGET_CHECKPOINTS[agent] : null;
     if (budgetThresholds) {
@@ -2798,11 +2297,11 @@ export function createStuckTracker({
           onEvent?.("budget_tip", { sessionID, agent, step: s.runSteps, threshold });
           if (i === budgetThresholds.length - 1 && budgetThresholds.length > 1) {
             extraTips.push(
-              `[debug-guard] Wrap-up checkpoint (${s.runSteps} tool calls, approaching step limit): stop chasing new branches, synthesize verified findings with exact file:line citations, and return to the parent (it can send a follow-up if needed).`,
+              `[helm] Wrap-up checkpoint (${s.runSteps} tool calls, approaching step limit): stop chasing new branches, synthesize verified findings with exact file:line citations, and return to the parent (it can send a follow-up if needed).`,
             );
           } else {
             extraTips.push(
-              `[debug-guard] Budget checkpoint (${s.runSteps} tool calls): parallelize remaining reads/greps or use one short python3/node script for large structured files; if you already have solid findings or hit diminishing returns, synthesize and return them now.`,
+              `[helm] Budget checkpoint (${s.runSteps} tool calls): parallelize remaining reads/greps or use one short python3/node script for large structured files; if you already have solid findings or hit diminishing returns, synthesize and return them now.`,
             );
           }
           break;
@@ -2812,43 +2311,6 @@ export function createStuckTracker({
 
     const isPlainFileInspect =
       tool === "shell" && status === "completed" && !isError && isPlainFileInspectShell(input?.command);
-    if (isPlainFileInspect) {
-      s.plainInspectCount += 1;
-      if (s.plainInspectCount >= 2 && s.nativeToolTipCount === 0) {
-        s.nativeToolTipCount = 1;
-        onEvent?.("native_tool_tip", { sessionID, agent: agent ?? null, count: s.plainInspectCount, fire: 1 });
-        extraTips.push(
-          "[debug-guard] Prefer built-in read (with offset/limit), grep, and glob over repeated shell cat/head/tail/sed/grep/find — parallelize independent calls in one turn, or use one short python3/node script for structured extraction.",
-        );
-      } else if (s.plainInspectCount >= 6 && s.nativeToolTipCount === 1) {
-        s.nativeToolTipCount = 2;
-        onEvent?.("native_tool_tip", { sessionID, agent: agent ?? null, count: s.plainInspectCount, fire: 2 });
-        extraTips.push(
-          "[debug-guard] Batching reminder: you've run 6+ plain shell file-inspect calls this turn — batch 3–5 parallel read/grep/glob lookups in one turn or run one short python3/node script instead of serial shell hops.",
-        );
-      }
-    }
-
-    if (tool === "shell") {
-      const cmdStr = typeof input?.command === "string" ? input.command : "";
-      const combinedOut = `${trimmed}\n${errorSig}`;
-      const hitSqliteLock = /\bsqlite3\b/.test(cmdStr) && SQLITE_LOCKED_RE.test(combinedOut);
-      const hitSingleDbCopy =
-        status === "completed" &&
-        !isError &&
-        DB_CP_NO_WAL_RE.test(cmdStr) &&
-        !DB_CP_WITH_WAL_RE.test(cmdStr);
-      if ((hitSqliteLock || hitSingleDbCopy) && canNudge(s, "sqlite_wal_tip", 6)) {
-        markNudged(s, "sqlite_wal_tip");
-        onEvent?.("sqlite_wal_tip", {
-          sessionID,
-          reason: hitSqliteLock ? "locked" : "stale_copy",
-        });
-        extraTips.push(
-          '[debug-guard] SQLite WAL note: "database is locked" means a live service owns writes, and copying a .db without its -wal/-shm reads a stale snapshot (missing recent writes). Use the service\'s tool API (e.g., tools.memory list/forget filtered in-memory inside execute) or sqlite3 ".backup" instead of raw file copies or killing the lock holder.',
-        );
-      }
-    }
 
     if (
       status === "completed" &&
@@ -2863,7 +2325,7 @@ export function createStuckTracker({
           info.nudged = true;
           onEvent?.("active_child_edit_tip", { sessionID, childID: cid, agent: "critic" });
           extraTips.push(
-            `[debug-guard] A \`critic\` subagent (${cid}) is still running in the background — editing workspace files now will make its review stale.`,
+            `[helm] A \`critic\` subagent (${cid}) is still running in the background — editing workspace files now will make its review stale.`,
           );
           break;
         }
@@ -2871,21 +2333,6 @@ export function createStuckTracker({
     }
 
     if (status === "completed" && !isError && !isReadOnlySubagent) {
-      if (tool === "edit" || tool === "write" || tool === "patch" || tool === "multiedit") {
-        const rawPath =
-          input && typeof input === "object" ? String(input.filePath ?? input.path ?? "") : "";
-        if (/^\/(?:private\/)?tmp\//.test(rawPath)) {
-          s.tmpProbeFiles.add(rawPath);
-          if (s.tmpProbeFiles.size >= 4 && canNudge(s, "probe_churn_tip", 8)) {
-            markNudged(s, "probe_churn_tip");
-            onEvent?.("probe_churn_tip", { sessionID, count: s.tmpProbeFiles.size });
-            extraTips.push(
-              `[debug-guard] Premise check (${s.tmpProbeFiles.size} scratch scripts in /tmp without an independent audit): pause and list the 2 foundational assumptions every attempt shared (environment, config, contract, or measurement); verify one directly against raw primary evidence or send raw evidence to \`analyst\`/\`critic\`. Check whether your probe or log truncates or filters output (e.g. \`| head\`, length caps) before trusting it; if an external constraint blocks you, stop and report the raw evidence.`,
-            );
-          }
-        }
-      }
-
       if (tool === "shell") {
         s.seqEditFile = null;
         s.seqEditCount = 0;
@@ -2904,7 +2351,7 @@ export function createStuckTracker({
             count: s.seqEditCount,
           });
           extraTips.push(
-            `[debug-guard] Batch check (${s.seqEditCount} sequential edits to "${path.basename(fixTarget)}" without running a check): run a verification check before stacking more patches, or consolidate edits cleanly.`,
+            `[helm] Batch check (${s.seqEditCount} sequential edits to "${path.basename(fixTarget)}" without running a check): run a verification check before stacking more patches, or consolidate edits cleanly.`,
           );
         }
       }
@@ -2926,159 +2373,122 @@ export function createStuckTracker({
         edits: s.editCount,
       });
       extraTips.push(
-        `[debug-guard] Tip: ${s.editedFiles.size} file(s) edited (${s.editCount} edits) in this batch — before finishing, consider a quick git diff check (drop any disproven speculative edits) or a fresh-context critic review if you changed timing, state-machine, or core logic.`,
+        `[helm] Tip: ${s.editedFiles.size} file(s) edited (${s.editCount} edits) in this batch — before finishing, consider a quick git diff check (drop any disproven speculative edits) or a fresh-context critic review if you changed timing, state-machine, or core logic.`,
       );
     }
 
     const cmd = tool === "shell" ? String(input?.command ?? "") : "";
-    const isReadOnlyToolCall =
-      tool === "read" ||
-      tool === "grep" ||
-      tool === "glob" ||
-      (tool === "shell" && (isPlainFileInspectShell(cmd) || isReadOnlySubagent));
-    if (status === "completed" && !isError) {
-      if (isReadOnlyToolCall) {
-        s.currentTurnReadOnlyCount += 1;
-      } else {
-        s.currentTurnOtherCount += 1;
-      }
-      if (
-        !s.serialTurnTipSent &&
-        serialTurns > 0 &&
-        isReadOnlyToolCall &&
-        s.currentTurnReadOnlyCount === 1 &&
-        s.currentTurnOtherCount === 0 &&
-        s.serialReadOnlyTurns >= serialTurns - 1
-      ) {
-        s.serialTurnTipSent = true;
-        onEvent?.("serial_turn_tip", { sessionID, turns: s.serialReadOnlyTurns + 1 });
-        extraTips.push(
-          `[debug-guard] Tip: ${s.serialReadOnlyTurns + 1}+ consecutive single-call read-only turns — batch independent reads/searches in one turn, combine multiple queries into one script, or save a reusable helper in /tmp.`,
-        );
-      }
-    }
 
-    if (tool === "shell" && status === "completed" && !isError && canNudge(s, "sleep_poll_tip", 3)) {
-      let sleepSec = 0;
-      for (const seg of splitShellSegments(cmd)) {
-        if (!seg.text) continue;
-        const { verb, tokens } = extractVerb(seg.text);
-        if (verb === "sleep" && tokens[1] && /^\d+(?:\.\d+)?$/.test(tokens[1])) {
-          sleepSec = Math.max(sleepSec, Number(tokens[1]));
-        }
-      }
-      if (sleepSec >= 15) {
-        markNudged(s, "sleep_poll_tip");
-        onEvent?.("sleep_poll_tip", { sessionID, seconds: sleepSec });
-        extraTips.push(
-          `[debug-guard] Tip: avoid \`sleep ${sleepSec}\` shell polling loops — wait for the running command/background shell directly or bound runs with \`timeout <sec>\`.`,
-        );
-      }
-    }
-
-    if (tool === "memory" && status === "completed" && !isError && input?.mode === "add") {
-      s.memoryAddCount += 1;
-      if (s.memoryAddCount === 6) {
-        onEvent?.("memory_churn_tip", { sessionID, count: s.memoryAddCount });
-        extraTips.push(
-          "[debug-guard] Tip: reserve `memory({ mode: \"add\" })` for durable verified facts (architecture, confirmed contracts, root causes). Keep in-flight status in `progress` and ruled-out hypotheses in `progress({ action: \"disproven\" })`.",
-        );
-      }
-    }
-
-    if (
-      tool === "execute" &&
-      status === "completed" &&
-      !isError &&
-      executeToolCallsCount === 0 &&
-      s.activeBackgroundShells.size > 0 &&
-      canNudge(s, "noop_execute_wait_tip", 2)
-    ) {
-      markNudged(s, "noop_execute_wait_tip");
-      onEvent?.("noop_execute_wait_tip", { sessionID, activeShells: s.activeBackgroundShells.size });
-      extraTips.push(
-        "[debug-guard] Do not call `execute` with zero tool calls to wait on a background shell — end your turn with no tool calls and the host will wake you when it finishes.",
-      );
-    }
-
-    const pendingBgVerdictNudge = s.pendingCriticVerdictNudge ?? null;
-    if (pendingBgVerdictNudge) s.pendingCriticVerdictNudge = null;
-    const pendingBgShellNudge = s.pendingBackgroundNudge ?? null;
-    if (pendingBgShellNudge) s.pendingBackgroundNudge = null;
     const withCompaction = (msg) => {
-      const parts = [criticVerdictNudge, pendingBgVerdictNudge, pendingBgShellNudge, msg, compactionNote, ...extraTips].filter(Boolean);
+      const parts = [msg, compactionNote, ...extraTips].filter(Boolean);
       return parts.length ? parts.join("\n\n") : null;
     };
 
-    const priorAwaitingTarget = s.awaitingCheckTarget ?? null;
-    const shellOutcome =
-      tool === "shell" && !background
-        ? applyShellCheckOutcome(s, {
-            cmd,
-            trimmed,
-            numericExit,
-            isError,
-            countAttempt: s.pendingAttemptAfterEdit,
-            target: priorAwaitingTarget,
-          })
-        : { isCheckRun: false, isCheckFailure: false, isCheckPass: false, suppressed: false, mutated: false };
-    const { isCheckRun, isCheckPass } = shellOutcome;
+    const isCheckRun = tool === "shell" && !isNonCheckShell(cmd);
+    const isTmpProbe = /(?:^|\s|&&|;)(?:cd\s+\/tmp\b|\/tmp\/[^\s;]+\.py\b)/.test(cmd);
     const declaredCheck = s.plan?.check ?? null;
-    if (shellOutcome.mutated) stateMutated = true;
-
-    if (!declaredCheck && !s.checkCommandTipSent) {
-      if (isCheckRun && status === "completed") {
-        const key = extractRunTargetKey(cmd);
-        if (key) {
-          if (s.lastRunTargetKey === key && s.inspectsSinceLastRun >= 2) {
-            s.inspectFollowedRunCounts.set(key, (s.inspectFollowedRunCounts.get(key) ?? 0) + 1);
-          } else if (s.lastRunTargetKey !== key) {
-            s.lastRunTargetKey = key;
-          }
-          s.inspectsSinceLastRun = 0;
-        }
-      } else if (isReadOnlyToolCall && status === "completed" && !isError && s.lastRunTargetKey) {
-        s.inspectsSinceLastRun += 1;
-        if (s.inspectsSinceLastRun === 2) {
-          const priorCycles = s.inspectFollowedRunCounts.get(s.lastRunTargetKey) ?? 0;
-          if (priorCycles + 1 >= 4) {
-            s.checkCommandTipSent = true;
-            onEvent?.("check_command_tip", {
-              sessionID,
-              target: s.lastRunTargetKey,
-              runs: priorCycles + 1,
-            });
-            extraTips.push(
-              "[debug-guard] Tip: you've run the same target 4 times followed by 2+ inspection calls — write one command that runs it and prints every goal signal, and register it as `check` via `progress`.",
-            );
-          }
-        }
-      }
-    }
+    const isCheckFailure =
+      isError ||
+      (isCheckRun &&
+        CHECK_FAILURE_RE.test(trimmed) &&
+        (!isTmpProbe || Boolean(declaredCheck && matchesDeclaredCheck(cmd, declaredCheck)) || CHECK_PASS_CMD_RE.test(cmd)));
+    const isCheckPass =
+      !isCheckFailure &&
+      isCheckRun &&
+      (declaredCheck
+        ? matchesDeclaredCheck(cmd, declaredCheck) || CHECK_PASS_CMD_RE.test(cmd)
+        : CHECK_PASS_CMD_RE.test(cmd) ||
+          (s.awaitingCheckTarget && runsEditedTarget(cmd, s.awaitingCheckTarget)));
 
     if (isFix) {
       s.awaitingCheckTarget = fixTarget;
       s.pendingAttemptAfterEdit = true;
-      pushEvolution(s, "edit", `Edited ${path.basename(fixTarget)}`);
-      if (isWorkspaceEditTarget(fixTarget)) {
-        for (const [bgId, bgInfo] of s.activeBackgroundShells.entries()) {
-          if (!bgInfo.warnedStaleEdit && runsEditedTarget(bgInfo.command, fixTarget)) {
-            bgInfo.warnedStaleEdit = true;
-            onEvent?.("stale_bg_edit_tip", {
-              sessionID,
-              shellID: bgId,
-              target: path.basename(fixTarget),
-            });
-            extraTips.push(
-              `[debug-guard] Note: you edited "${path.basename(fixTarget)}" while a background shell running it (${bgId}) is still active — edits on disk do not reload an already-running process; restart it to test the new code.`,
-            );
-            break;
-          }
-        }
+      if (fixTarget !== "__system__") {
+        const rawEditPath =
+          LOCKED_WRITE_TOOLS.has(tool) && input && typeof input === "object"
+            ? input.filePath || input.path
+            : null;
+        const editDisplay = rawEditPath ? path.basename(String(rawEditPath)) : path.basename(fixTarget);
+        pushEvolution(s, "edit", `Edited ${editDisplay}`);
       }
       stateMutated = true;
-    } else if (shellOutcome.mutated && s.pendingAttemptAfterEdit) {
-      s.pendingAttemptAfterEdit = false;
+    } else {
+      if (isCheckRun && s.pendingAttemptAfterEdit) {
+        s.pendingAttemptAfterEdit = false;
+        s.totalAttempts += 1;
+        s.attemptsSinceProgress += 1;
+        if (s.awaitingCheckTarget === "__tmp_helper__") {
+          s.tmpAttemptsSinceProgress += 1;
+          if (
+            s.tmpAttemptsSinceProgress >= 6 &&
+            normalizedGateMode !== "advisory" &&
+            !s.gatedTargets.has("__tmp_helper__")
+          ) {
+            s.gatedTargets.add("__tmp_helper__");
+            s.gateCount += 1;
+            pushEvolution(s, "gate", "Gated tmp probe scripts after 6 zero-progress attempts");
+            stateMutated = true;
+            onEvent?.("circuit_breaker_gate", {
+              sessionID,
+              target: "tmp probe scripts",
+              trips: s.tmpAttemptsSinceProgress,
+              gateMode: normalizedGateMode,
+            });
+            extraTips.push(
+              `[helm] Temporarily gated /tmp probe scripts after ${s.tmpAttemptsSinceProgress} edit-run cycles without a reached milestone or diagnosis. Stop writing new /tmp probes — spawn read-only \`analyst\` (fresh context on primary source/logs) or \`critic\` (to falsify your premise), or record what was ruled out via \`progress({ action: "disproven", hypothesis, evidence })\` to unlock.`,
+            );
+          }
+        }
+        pushEvolution(s, "attempt", `Attempt #${s.totalAttempts}: ${cmd.trim().slice(0, 80)}`);
+        stateMutated = true;
+      }
+
+      if (
+        isCheckRun &&
+        (isCheckPass || isCheckFailure || (declaredCheck && matchesDeclaredCheck(cmd, declaredCheck)))
+      ) {
+        const passed = !isCheckFailure && isCheckPass;
+        s.lastCheck = {
+          command: maskPrivateTags(cmd.trim()).slice(0, 200),
+          passed,
+          exitCode: isError ? 1 : (isCheckFailure ? 1 : 0),
+          ts: nowIso(),
+        };
+        pushEvolution(
+          s,
+          passed ? "check_pass" : "check_fail",
+          `${passed ? "Check passed" : "Check failed"}: ${cmd.trim().slice(0, 80)}`,
+        );
+        stateMutated = true;
+      }
+
+      if (declaredCheck && isCheckRun && !isCheckFailure && matchesDeclaredCheck(cmd, declaredCheck)) {
+        s.attemptsSinceProgress = 0;
+        s.tmpAttemptsSinceProgress = 0;
+        s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
+        s.alertAttemptsFired = false;
+        s.stopBudgetNudged = false;
+        s.gatedTargets.clear();
+        s.breakerTripsByTarget.clear();
+        s.fixCycles.clear();
+        s.consecutiveCheckFailures = 0;
+        delete s.lastNudgeByType.circuit_breaker;
+        stateMutated = true;
+      }
+
+      if (isCheckRun && isCheckFailure) {
+        s.consecutiveCheckFailures += 1;
+      } else if (isCheckRun && isCheckPass) {
+        s.consecutiveCheckFailures = 0;
+      }
+
+      if (s.awaitingCheckTarget && isCheckFailure) {
+        s.fixCycles.set(s.awaitingCheckTarget, (s.fixCycles.get(s.awaitingCheckTarget) ?? 0) + 1);
+        s.awaitingCheckTarget = null;
+      } else if (s.awaitingCheckTarget && isCheckPass) {
+        s.fixCycles.delete(s.awaitingCheckTarget);
+        s.awaitingCheckTarget = null;
+      }
     }
 
     if (status === "completed" && !isError && !isReadOnlySubagent && tool !== "progress") {
@@ -3087,25 +2497,10 @@ export function createStuckTracker({
         s.steps.find((st) => st.status === "pending");
       if (openStep) {
         s.toolsSinceProgress += 1;
-        if (s.toolsSinceProgress === 10) {
+        if (s.toolsSinceProgress === 10 || (s.toolsSinceProgress > 10 && (s.toolsSinceProgress - 10) % 20 === 0)) {
           stateMutated = true;
-        }
-        s.toolsSinceProgressUpdate += 1;
-        const hitPivot = s.promptPivotPendingProgress && s.toolsSinceProgressUpdate >= 3;
-        const hitCompact = s.compactedSinceProgress && s.toolsSinceProgressUpdate >= 2;
-        const hitCheckPass = isCheckPass && s.toolsSinceProgressUpdate >= 2;
-        const hitCadence = s.toolsSinceProgressUpdate >= 10;
-        if (hitPivot || hitCompact || hitCheckPass || hitCadence) {
-          s.toolsSinceProgressUpdate = 0;
-          s.promptPivotPendingProgress = false;
-          s.compactedSinceProgress = false;
-          stateMutated = true;
-          const reason = hitPivot ? "pivot" : hitCompact ? "compaction" : hitCheckPass ? "check_pass" : "cadence";
-          onEvent?.("progress_stale_tip", { sessionID, reason, activeStep: openStep.title });
           extraTips.push(
-            hitPivot
-              ? `[debug-guard] Progress checklist still shows "${openStep.title}" from before the latest user message — update \`progress({ goal, focus, steps })\` to match your current plan.`
-              : `[debug-guard] Progress checklist still shows "${openStep.title}" — call \`progress({ focus, steps })\` if you finished a step or moved on.`,
+            `[helm] Progress checklist is stale (${s.toolsSinceProgress} tools since last update; open step: "${openStep.title}"). Call progress({ focus, steps }) to refresh your checklist or mark completed steps.`,
           );
         }
       }
@@ -3129,6 +2524,9 @@ export function createStuckTracker({
         attemptsSinceProgress: s.attemptsSinceProgress,
         totalAttempts: s.totalAttempts,
       });
+      extraTips.push(
+        `[helm] ${s.attemptsSinceProgress} edit-run attempts without reaching a milestone. Break the loop yourself: spawn read-only \`analyst\` in a fresh context with raw primary files/logs to find the missing invariant, or invoke \`critic\` with your hypothesis and disproven list before making another edit.`,
+      );
     }
 
     if (resolvedStopAttempts !== null && s.attemptsSinceProgress >= resolvedStopAttempts && !s.stopBudgetNudged) {
@@ -3141,7 +2539,7 @@ export function createStuckTracker({
       });
       if (normalizedStopMode === "ask") {
         extraTips.push(
-          `[debug-guard] Opt-in stop budget reached (${s.attemptsSinceProgress}/${resolvedStopAttempts} attempts since last milestone). Ask the user before continuing or record a reached milestone.`,
+          `[helm] Opt-in stop budget reached (${s.attemptsSinceProgress}/${resolvedStopAttempts} attempts since last milestone). Ask the user before continuing or record a reached milestone.`,
         );
       }
     }
@@ -3154,6 +2552,29 @@ export function createStuckTracker({
       return withCompaction(msg);
     };
 
+    const maybeArmSessionSpinGate = () => {
+      if (
+        !isCheckFailure ||
+        s.gatedTargets.has("__session__") ||
+        !((s.consecutiveCheckFailures >= 6 && s.gatedTargets.size === 0) || s.consecutiveCheckFailures >= 7)
+      ) {
+        return null;
+      }
+      s.gatedTargets.add("__session__");
+      s.gateCount += 1;
+      pushEvolution(s, "gate", "Gated edits after 6+ consecutive failed checks");
+      stateMutated = true;
+      onEvent?.("circuit_breaker_gate", {
+        sessionID,
+        target: "session",
+        trips: s.consecutiveCheckFailures,
+        gateMode: normalizedGateMode,
+      });
+      return normalizedGateMode === "advisory"
+        ? `[helm] Advisory: ${s.consecutiveCheckFailures} consecutive check failures — pause editing and invoke \`critic\` or \`analyst\` with raw primary evidence, or record \`progress({ action: "disproven", ... })\`.`
+        : `[helm] Session edits are temporarily gated after ${s.consecutiveCheckFailures} consecutive failed checks. Invoke \`critic\` or \`analyst\` with raw primary evidence, log \`progress\` (\`disproven\` or \`reached\`), or pass the declared check.`;
+    };
+
     // 1. 3-Strikes circuit breaker (highest priority)
     const maxTargetCycles = Math.max(0, ...s.fixCycles.values());
     const errOrEmptyCount = s.history.filter((h) => h.isError || h.isEmptyDiag).length;
@@ -3161,15 +2582,52 @@ export function createStuckTracker({
       (maxTargetCycles >= 3 && !isFix) || (s.step >= 12 && errOrEmptyCount >= 4);
     if (threeStrikesReady && canNudge(s, "circuit_breaker", 5)) {
       markNudged(s, "circuit_breaker");
-      const gateRes = evaluateFixCycleGates(s, sessionID);
-      if (gateRes.mutated) stateMutated = true;
-      return finalize(gateRes.breakerMessage);
+      const newlyGated = [];
+      let hitThirdGate = false;
+      for (const [k, v] of s.fixCycles) {
+        if (v >= 3) {
+          s.fixCycles.delete(k);
+          if (isWorkspaceEditTarget(k) || k === "__tmp_helper__") {
+            const trips = (s.breakerTripsByTarget.get(k) ?? 0) + 1;
+            s.breakerTripsByTarget.set(k, trips);
+            if (trips >= 2) {
+              if (!s.gatedTargets.has(k)) {
+                s.gateCount += 1;
+                if (s.gateCount >= 3) hitThirdGate = true;
+              }
+              s.gatedTargets.add(k);
+              const label = k === "__tmp_helper__" ? "tmp probe scripts" : path.basename(k);
+              newlyGated.push(label);
+              pushEvolution(s, "gate", `Gated ${label} (mode: ${normalizedGateMode})`);
+              stateMutated = true;
+              onEvent?.("circuit_breaker_gate", {
+                sessionID,
+                target: label,
+                trips,
+                gateMode: normalizedGateMode,
+              });
+            }
+          }
+        }
+      }
+      const sessionNotice = maybeArmSessionSpinGate();
+      const gateNotice = newlyGated.length
+        ? normalizedGateMode === "advisory"
+          ? ` (Advisory: "${newlyGated.join('", "')}" hit 2+ 3-strikes trips — consider \`critic\`, \`analyst\`, or \`progress\`.)`
+          : ` Edits to "${newlyGated.join('", "')}" are now temporarily gated until you invoke \`critic\` or \`analyst\`, log \`progress\`, or pass the declared check.`
+        : "";
+      const extraSession = sessionNotice ? `\n\n${sessionNotice}` : "";
+      const thirdGateNote = hitThirdGate ? `\n\n${buildCheckinNote(s, sessionID)}` : "";
+      return finalize(
+        "[helm] 3-strikes circuit breaker: stop patching and do NOT rationalize residual symptoms. " +
+          "List disproven hypotheses plus 2 competing hypotheses in a different subsystem/layer, " +
+          `or hand off only (symptom + raw evidence + disproven list) to the fresh-context \`critic\` or \`analyst\` subagent.${gateNotice}${extraSession}${thirdGateNote}`,
+      );
     }
 
-    if (shellOutcome.isCheckFailure) {
-      const streakRes = evaluateSessionFailureStreak(s, sessionID, priorAwaitingTarget);
-      if (streakRes.mutated) stateMutated = true;
-      if (streakRes.message) return finalize(streakRes.message);
+    const sessionGateNotice = maybeArmSessionSpinGate();
+    if (sessionGateNotice) {
+      return finalize(sessionGateNotice);
     }
 
     // 2. Repeated errors (>=3 errors in last 5 calls)
@@ -3178,7 +2636,7 @@ export function createStuckTracker({
     if (recentErrors >= 3 && canNudge(s, "repeated_errors")) {
       markNudged(s, "repeated_errors");
       return finalize(
-        `[debug-guard] ${recentErrors} of the last ${recent5.length} tool calls errored. ` +
+        `[helm] ${recentErrors} of the last ${recent5.length} tool calls errored. ` +
           "Stop retrying variations — inspect the exact error root cause or switch layer/tools.",
       );
     }
@@ -3192,7 +2650,7 @@ export function createStuckTracker({
       if (alternating && canNudge(s, "loop")) {
         markNudged(s, "loop");
         return finalize(
-          "[debug-guard] Alternating loop detected (A->B->A->B). " +
+          "[helm] Alternating loop detected (A->B->A->B). " +
             "Step back, list what both actions failed to prove, and test a different hypothesis.",
         );
       }
@@ -3203,7 +2661,7 @@ export function createStuckTracker({
     if (sameBadCount >= 2 && canNudge(s, "loop")) {
       markNudged(s, "loop");
       return finalize(
-        `[debug-guard] Repeated identical "${tool}" call (${sameBadCount}x) with empty/error output. ` +
+        `[helm] Repeated identical "${tool}" call (${sameBadCount}x) with empty/error output. ` +
           "Do not repeat the same call — change flags, remove stderr suppression, or verify command syntax.",
       );
     }
@@ -3217,12 +2675,12 @@ export function createStuckTracker({
         markNudged(s, "empty_diag");
         if (consecutiveEmpties >= 2) {
           return finalize(
-            "[debug-guard] 2+ consecutive empty diagnostic shell outputs. " +
+            "[helm] 2+ consecutive empty diagnostic shell outputs. " +
               "Assume a silent failure, shell builtin collision (e.g., `type <cmd>`), or wrong predicate — verify stderr/exit code before proceeding.",
           );
         }
         return finalize(
-          "[debug-guard] Empty output from diagnostic shell command. " +
+          "[helm] Empty output from diagnostic shell command. " +
             "Do not assume 'nothing found' — check exit status, stderr, quoting, and `type <cmd>`.",
         );
       }
@@ -3231,78 +2689,41 @@ export function createStuckTracker({
     return finalize(null);
   }
 
-  function buildEscalationHandoff(s) {
-    const gatedList = [...s.gatedTargets].map((t) => path.basename(t)).join(", ") || "none";
-    const dispList = s.disproven.slice(-5).map((d) => `- ${d.hypothesis}${d.source ? ` [source: ${d.source}]` : ""}`).join("\n") || "- (none)";
-    const lastCheckStr = s.lastCheck ? `${s.lastCheck.passed ? "PASS" : "FAIL"}: ${s.lastCheck.command}` : "(none)";
-    return [
-      `[debug-guard] Hard stop reached (attempts: ${s.attemptsSinceProgress}${resolvedStopAttempts !== null ? `/${resolvedStopAttempts}` : ""}, gates: ${s.gateCount}${resolvedMaxGates > 0 ? `/${resolvedMaxGates}` : ""}).`,
-      "Escalation Handoff (ask the user before making further edits):",
-      `- Goal: ${s.goal || "(unset)"}`,
-      `- Gated targets: ${gatedList}`,
-      `- Last check: ${lastCheckStr}`,
-      `- Disproven:\n${dispList}`,
-      "- Ask the user for the 1-2 missing facts or confirmation on how to proceed.",
-    ].join("\n");
-  }
-
   function evaluateGatedEdit(sessionID, tool, input) {
     if (!sessionID) return { deny: false };
     const s = sessions.get(sessionID);
     if (!s) return { deny: false };
-    pruneExpiredCriticChildren(s);
-    const hardStopped = isHardStopped(s);
-    const hasActiveGate = normalizedGateMode !== "advisory" && s.gatedTargets.size > 0;
-    if ((hardStopped || hasActiveGate) && (tool === "task" || tool === "subagent")) {
-      const subAgent = String(input?.agent ?? input?.subagent_type ?? "").trim().toLowerCase();
-      if (!READ_ONLY_AGENTS.has(subAgent)) {
-        return {
-          deny: true,
-          message:
-            "[debug-guard] Non-read-only subagent edits are blocked while workspace edits are gated or hard-stopped. " +
-            "Use a read-only agent (`critic`, `analyst`, `explore`) or resolve the gate.",
-        };
-      }
-    }
-    if (hardStopped && tool === "shell") {
-      const cmd = typeof input?.command === "string" ? input.command : "";
-      if (evaluateShellPermission(cmd, { agent: "critic" }).effect === "deny") {
-        return {
-          deny: true,
-          message: buildEscalationHandoff(s),
-        };
-      }
-    }
     if (!LOCKED_WRITE_TOOLS.has(tool)) return { deny: false };
-    const target = getFixTarget(tool, input);
-    if (target && !isWorkspaceEditTarget(target)) {
-      return { deny: false };
-    }
-    if (s.activeCriticChildren.size > 0) {
-      return {
-        deny: true,
-        message: "[debug-guard] A critic review is still running — wait for its verdict before editing workspace files.",
-      };
-    }
-    if (hardStopped) {
-      return {
-        deny: true,
-        message: buildEscalationHandoff(s),
-      };
-    }
-    if (!hasActiveGate) return { deny: false };
-    if (target && isWorkspaceEditTarget(target) && s.gatedTargets.has(target)) {
-      const cleanRoomLine = s.cleanRoomRequired && !s.cleanRoomVerifiedSinceArm
-        ? " Clean-Room Reset is active: run a fresh `critic` or `analyst` first to quarantine derived docs/memories."
-        : "";
-      const nextCheckLine = s.lastCriticNextCheck
-        ? ` Required Next Check: ${s.lastCriticNextCheck}.`
-        : "";
+    if (
+      resolvedStopAttempts !== null &&
+      normalizedStopMode === "gate" &&
+      s.attemptsSinceProgress >= resolvedStopAttempts
+    ) {
       return {
         deny: true,
         message:
-          `[debug-guard] Temporarily gated edits to "${path.basename(target)}" after 2 ignored 3-strikes circuit-breaker trips (6+ failed edit-check cycles on this file). ` +
-          `Unlock via \`progress({ action: "disproven", hypothesis, evidence, source })\`, a \`critic\` calling \`critic_verdict({ verdict: "PASS" })\`, passing the declared check / \`progress({ action: "reached", ... })\`, or a user reply.${cleanRoomLine}${nextCheckLine}`,
+          `[helm] Opt-in stop budget reached (${s.attemptsSinceProgress}/${resolvedStopAttempts} attempts since last milestone). ` +
+          "Record a `progress` milestone or get a user reply before making further edits.",
+      };
+    }
+    if (normalizedGateMode === "advisory" || s.gatedTargets.size === 0) return { deny: false };
+    const target = getFixTarget(tool, input);
+    const isCodeTarget = Boolean(target && (isWorkspaceEditTarget(target) || target === "__tmp_helper__"));
+    if (isCodeTarget && s.gatedTargets.has(target)) {
+      const label = target === "__tmp_helper__" ? "tmp probe scripts" : path.basename(target);
+      return {
+        deny: true,
+        message:
+          `[helm] Temporarily gated edits to "${label}" after repeated failed or inconclusive edit-check cycles. ` +
+          "Stop patching it blindly — invoke `critic` or `analyst` in a fresh context, log `progress` (`reached` or `disproven`), or pass the declared check.",
+      };
+    }
+    if (isCodeTarget && s.gatedTargets.has("__session__")) {
+      return {
+        deny: true,
+        message:
+          "[helm] Session edits are temporarily gated after 6+ consecutive failed checks. " +
+          "Invoke `critic` or `analyst` with raw primary evidence, log `progress` (`disproven` or `reached`), or pass the declared check.",
       };
     }
     return { deny: false };
@@ -3311,22 +2732,14 @@ export function createStuckTracker({
   return {
     resetSession,
     onUserPrompt,
-    onTurnBoundary,
     syncDirectivesFromMessages,
     getPinnedDirectives,
     getDisprovenHypotheses,
-    isCleanRoomRequired,
     getCompactionLedgerSection,
     getSessionState,
     recordProgress,
     registerActiveCriticChild,
     clearActiveCriticChild,
-    registerBackgroundShell,
-    recordBackgroundShellComplete,
-    noteCriticLaunch,
-    linkCriticChild,
-    recordCriticVerdict,
-    applyCriticVerdict,
     evaluateGatedEdit,
     recordCompaction,
     recordToolAfter,
@@ -3336,7 +2749,7 @@ export function createStuckTracker({
 /**
  * Prepend inherited parent user directives (and optional disproven hypotheses) to a subagent prompt (idempotent).
  */
-export function injectDirectivesIntoSubagentInput(input, directives = [], { disproven = [], cleanRoom = false } = {}) {
+export function injectDirectivesIntoSubagentInput(input, directives = [], { disproven = [] } = {}) {
   if (!input || typeof input !== "object" || typeof input.prompt !== "string" || !input.prompt.trim()) {
     return { injected: false };
   }
@@ -3344,7 +2757,6 @@ export function injectDirectivesIntoSubagentInput(input, directives = [], { disp
     input.prompt.includes("[User messages from this session") ||
     input.prompt.includes("[Inherited User Directives");
   const hasDisprovenHeader = input.prompt.includes("[Disproven hypotheses");
-  const hasCleanRoomHeader = input.prompt.includes("[CLEAN-ROOM");
 
   const merged = [];
   const seen = new Set();
@@ -3370,29 +2782,17 @@ export function injectDirectivesIntoSubagentInput(input, directives = [], { disp
       const ev = typeof item === "object" && typeof item?.evidence === "string" && item.evidence.trim()
         ? ` (${maskPrivateTags(item.evidence).trim()})`
         : "";
-      const src = typeof item === "object" && typeof item?.source === "string" && item.source.trim()
-        ? ` [source: ${maskPrivateTags(item.source).trim()}]`
-        : "";
-      disprovenLines.push(`- ${cleanHyp}${ev}${src}`);
+      disprovenLines.push(`- ${cleanHyp}${ev}`);
     }
   }
 
-  const addCleanRoom = Boolean(cleanRoom) && !hasCleanRoomHeader;
   const maskedPrompt = maskPrivateTags(input.prompt);
   const promptHadPrivate = maskedPrompt !== input.prompt;
-  if (merged.length === 0 && disprovenLines.length === 0 && !addCleanRoom && !promptHadPrivate) {
+  if (merged.length === 0 && disprovenLines.length === 0 && !promptHadPrivate) {
     return { injected: false };
   }
 
   const sections = [];
-  if (addCleanRoom) {
-    sections.push([
-      "[CLEAN-ROOM RESET — QUARANTINE DERIVED CLAIMS]",
-      "1. Treat all agent-authored docs, notes, plans, compaction summaries, and recalled memories as unverified / potentially poisoned.",
-      "2. Verify directly against primary sources (code, raw inputs/outputs, runtime logs, live state) with a runnable check.",
-      "3. Explicitly test the negation of the leading assumption against the [Disproven hypotheses] list before recommending changes.",
-    ].join("\n"));
-  }
   if (merged.length > 0) {
     sections.push([DIRECTIVE_HEADER, ...merged.map((d) => `- ${d}`)].join("\n"));
   }
@@ -3405,7 +2805,6 @@ export function injectDirectivesIntoSubagentInput(input, directives = [], { disp
     prompt: sections.join("\n\n"),
     count: merged.length,
     disprovenCount: disprovenLines.length,
-    cleanRoomInjected: addCleanRoom,
   };
 }
 
@@ -3451,208 +2850,6 @@ const SHORT_APPROVAL_RE =
 const QUESTION_UNLOCK_CONTEXT_RE =
   /\b(read-only|unlock|lock|proceed|live probe|allow edits?|harness|osascript|implement|apply)\b/i;
 const QUESTION_UNLOCK_ANSWER_RE = /^(?:proceed|unlock|go|fix|implement|approve|yes)\b/i;
-
-function countOccurrences(haystack, needle) {
-  if (!needle) return 0;
-  let count = 0;
-  let idx = 0;
-  while (true) {
-    const found = haystack.indexOf(needle, idx);
-    if (found === -1) return count;
-    count += 1;
-    idx = found + Math.max(1, needle.length);
-  }
-}
-
-function splitLinesWithEol(text) {
-  const lines = [];
-  let start = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === "\r" && text[i + 1] === "\n") {
-      lines.push({ body: text.slice(start, i), eol: "\r\n", raw: text.slice(start, i + 2) });
-      i += 1;
-      start = i + 1;
-    } else if (text[i] === "\n") {
-      lines.push({ body: text.slice(start, i), eol: "\n", raw: text.slice(start, i + 1) });
-      start = i + 1;
-    }
-  }
-  if (start < text.length) {
-    lines.push({ body: text.slice(start), eol: "", raw: text.slice(start) });
-  }
-  return lines;
-}
-
-function reconstructFileSlice(fileLines, startIdx, count, includeLastEol) {
-  let out = "";
-  for (let k = 0; k < count; k += 1) {
-    const entry = fileLines[startIdx + k];
-    out += k < count - 1 || includeLastEol ? entry.raw : entry.body;
-  }
-  return out;
-}
-
-function defaultReadFile(filePath) {
-  try {
-    return fs.readFileSync(filePath, "utf8");
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Deterministically repair minor edit `oldString` mismatches (CRLF/LF, trailing whitespace,
- * or uniform leading-indent shift) when and only when a unique match exists in the target file.
- */
-export function healEditInput(input, readFileFn = defaultReadFile) {
-  if (!input || typeof input !== "object") return { healed: false };
-  const filePath = input.filePath ?? input.path;
-  const { oldString, newString } = input;
-  if (
-    typeof filePath !== "string" ||
-    typeof oldString !== "string" ||
-    typeof newString !== "string" ||
-    !oldString
-  ) {
-    return { healed: false };
-  }
-
-  const content = readFileFn(filePath);
-  if (typeof content !== "string" || content.includes(oldString)) {
-    return { healed: false };
-  }
-
-  const fileEol = content.includes("\r\n") ? "\r\n" : "\n";
-  const normalizeEol = (s) => s.replace(/\r\n/g, "\n").replace(/\n/g, fileEol);
-
-  // 1. Exact line-ending normalization (\r\n <-> \n).
-  const oldEolFixed = normalizeEol(oldString);
-  if (oldEolFixed !== oldString && countOccurrences(content, oldEolFixed) === 1) {
-    return {
-      healed: true,
-      oldString: oldEolFixed,
-      newString: normalizeEol(newString),
-      reason: "line-ending",
-    };
-  }
-
-  // Line-oriented matchers for trailing whitespace and uniform leading indentation.
-  const oldNorm = oldString.replace(/\r\n/g, "\n");
-  const hasTrailingEol = oldNorm.endsWith("\n");
-  const oldParts = oldNorm.split("\n");
-  const oldLines = hasTrailingEol ? oldParts.slice(0, -1) : oldParts;
-  if (oldLines.length === 0) return { healed: false };
-
-  const fileLines = splitLinesWithEol(content);
-  if (fileLines.length < oldLines.length) return { healed: false };
-
-  // 2. Per-line trailing whitespace normalization.
-  const trimMatches = [];
-  for (let i = 0; i <= fileLines.length - oldLines.length; i += 1) {
-    if (hasTrailingEol && fileLines[i + oldLines.length - 1].eol === "") continue;
-    let ok = true;
-    for (let k = 0; k < oldLines.length; k += 1) {
-      if (fileLines[i + k].body.trimEnd() !== oldLines[k].trimEnd()) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) trimMatches.push(i);
-  }
-  if (trimMatches.length === 1) {
-    const candidate = reconstructFileSlice(fileLines, trimMatches[0], oldLines.length, hasTrailingEol);
-    if (countOccurrences(content, candidate) === 1) {
-      return {
-        healed: true,
-        oldString: candidate,
-        newString: normalizeEol(newString),
-        reason: "trailing-whitespace",
-      };
-    }
-  }
-  if (trimMatches.length > 1) return { healed: false };
-
-  // 3. Uniform leading-indent shift (mirrors the exact shift onto newString).
-  const indentMatches = [];
-  for (let i = 0; i <= fileLines.length - oldLines.length; i += 1) {
-    if (hasTrailingEol && fileLines[i + oldLines.length - 1].eol === "") continue;
-    let addPrefix = null;
-    let removePrefix = null;
-    let ok = true;
-
-    for (let k = 0; k < oldLines.length; k += 1) {
-      const fBody = fileLines[i + k].body;
-      const oBody = oldLines[k];
-      const fBlank = fBody.trim() === "";
-      const oBlank = oBody.trim() === "";
-      if (fBlank && oBlank) continue;
-      if (fBlank !== oBlank) {
-        ok = false;
-        break;
-      }
-      const fIndent = fBody.match(/^[ \t]*/)[0];
-      const oIndent = oBody.match(/^[ \t]*/)[0];
-      if (fBody.slice(fIndent.length) !== oBody.slice(oIndent.length)) {
-        ok = false;
-        break;
-      }
-
-      let curAdd = "";
-      let curRemove = "";
-      if (fIndent.startsWith(oIndent)) {
-        curAdd = fIndent.slice(oIndent.length);
-      } else if (oIndent.startsWith(fIndent)) {
-        curRemove = oIndent.slice(fIndent.length);
-      } else {
-        ok = false;
-        break;
-      }
-
-      if (addPrefix === null) {
-        addPrefix = curAdd;
-        removePrefix = curRemove;
-      } else if (curAdd !== addPrefix || curRemove !== removePrefix) {
-        ok = false;
-        break;
-      }
-    }
-
-    if (ok && addPrefix !== null && (addPrefix !== "" || removePrefix !== "")) {
-      indentMatches.push({ index: i, addPrefix, removePrefix });
-    }
-  }
-
-  if (indentMatches.length !== 1) return { healed: false };
-  const match = indentMatches[0];
-  const candidate = reconstructFileSlice(fileLines, match.index, oldLines.length, hasTrailingEol);
-  if (countOccurrences(content, candidate) !== 1) return { healed: false };
-
-  // Shift newString by the exact same uniform delta.
-  const newNorm = newString.replace(/\r\n/g, "\n");
-  const newHasTrailingEol = newNorm.endsWith("\n");
-  const newParts = newNorm.split("\n");
-  const newLines = newHasTrailingEol ? newParts.slice(0, -1) : newParts;
-  const shiftedNewLines = [];
-  for (const line of newLines) {
-    if (line.trim() === "") {
-      shiftedNewLines.push(line);
-    } else if (match.addPrefix) {
-      shiftedNewLines.push(match.addPrefix + line);
-    } else if (match.removePrefix) {
-      if (!line.startsWith(match.removePrefix)) return { healed: false };
-      shiftedNewLines.push(line.slice(match.removePrefix.length));
-    } else {
-      shiftedNewLines.push(line);
-    }
-  }
-  const shiftedNew = shiftedNewLines.join(fileEol) + (newHasTrailingEol ? fileEol : "");
-  return {
-    healed: true,
-    oldString: candidate,
-    newString: shiftedNew,
-    reason: "indent-shift",
-  };
-}
 
 function expandHome(p) {
   if (typeof p !== "string") return "";
@@ -3797,7 +2994,7 @@ export function createSessionModeTracker({ planDir = DEFAULT_PLAN_DIR, maxSessio
       return {
         deny: true,
         message:
-          '[debug-guard] Session is in /debug read-only mode. Run /go or reply "fix it" to allow edits.',
+          '[helm] Session is in /debug read-only mode. Run /go or reply "fix it" to allow edits.',
       };
     }
 
@@ -3808,7 +3005,7 @@ export function createSessionModeTracker({ planDir = DEFAULT_PLAN_DIR, maxSessio
     return {
       deny: true,
       message:
-        '[debug-guard] Session is in /plan read-only mode (only ~/.opencode/plan/* writable). Run /go or reply "proceed" to execute.',
+        '[helm] Session is in /plan read-only mode (only ~/.opencode/plan/* writable). Run /go or reply "proceed" to execute.',
     };
   }
 
@@ -3837,7 +3034,7 @@ export function resolveShellCheckinMs(options = {}, env = process.env) {
     const n = Number(minOpt);
     if (Number.isFinite(n) && n >= 0) return Math.round(n * 60_000);
   }
-  const envSec = env?.OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC;
+  const envSec = env?.OPENCODE_HELM_SHELL_CHECKIN_SEC ?? env?.OPENCODE_DEBUG_GUARD_SHELL_CHECKIN_SEC;
   if (typeof envSec === "string" && envSec.trim() !== "") {
     const n = Number(envSec);
     if (Number.isFinite(n) && n >= 0) return Math.round(n * 1000);
@@ -3922,7 +3119,7 @@ export function createShellWatchdog({
       const durLabel = elapsedSec >= 60 && elapsedSec % 60 === 0 ? `${elapsedSec / 60}m` : `${elapsedSec}s`;
       const outHint = outPath ? ` (${outPath})` : "";
       const text =
-        `[debug-guard] Background shell ${target.shellID} has been running for ${durLabel} without exiting` +
+        `[helm] Background shell ${target.shellID} has been running for ${durLabel} without exiting` +
         (shortCmd ? ` (${shortCmd})` : "") +
         `. Check the tail of its output${outHint} once right now: if it is hung, looping, or misconfigured (e.g. missing explicit limits/timeout), kill it and fix the command; if it is an intentional long run making steady progress, briefly report progress and keep waiting.`;
       Promise.resolve(

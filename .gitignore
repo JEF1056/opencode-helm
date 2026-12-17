@@ -2,3 +2,6 @@ events.jsonl
 directives/
 ledger/
 node_modules/
+dist/
+*.log
+.DS_Store

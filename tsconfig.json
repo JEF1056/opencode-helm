@@ -6,10 +6,8 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "jsx": "preserve",
-    "jsxImportSource": "solid-js",
     "types": ["node"],
-    "lib": ["ES2023", "DOM"]
+    "lib": ["ES2023"]
   },
-  "include": ["src", "test", "vite.config.ts"]
+  "include": ["src", "test"]
 }
