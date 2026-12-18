@@ -2393,11 +2393,11 @@ test("isNonCheckShell excludes log tails, ps polls, git reads, and ast.parse fro
   assert.equal(tracker.getSessionState("nc-1").attemptsSinceProgress, 0);
 });
 
-test("/tmp probe 2x 3-strikes gates __tmp_helper__ and 6 cross-file check failures gate __session__", () => {
+test("/tmp probe 3 zero-progress attempts gate __tmp_helper__ and 4 cross-file check failures gate __session__", () => {
   const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
 
-  // 6 edit -> erroring run cycles on /tmp probes gate further /tmp edits
-  for (let i = 0; i < 6; i += 1) {
+  // 3 edit -> erroring run cycles on /tmp probes gate further /tmp edits
+  for (let i = 0; i < 3; i += 1) {
     tracker.recordToolAfter({ sessionID: "tmp-1", tool: "write", input: { filePath: `/tmp/probe_${i}.py` }, status: "completed", text: "ok" });
     tracker.recordToolAfter({ sessionID: "tmp-1", tool: "shell", input: { command: `python3 /tmp/probe_${i}.py` }, status: "error", errorMessage: "Exit code: 1", text: "" });
   }
@@ -2405,11 +2405,14 @@ test("/tmp probe 2x 3-strikes gates __tmp_helper__ and 6 cross-file check failur
   tracker.recordToolAfter({ sessionID: "tmp-1", tool: "subagent", input: { agent: "critic", prompt: "audit" }, status: "completed", text: "INCOMPLETE" });
   assert.equal(tracker.evaluateGatedEdit("tmp-1", "write", { filePath: "/tmp/probe_next.py" }).deny, false);
 
-  // 6 consecutive failures across different workspace files arm __session__ gate (read-only shell cannot bypass)
-  for (let i = 0; i < 6; i += 1) {
+  // 4 consecutive failures across different workspace files arm __session__ gate (read-only shell cannot bypass)
+  for (let i = 0; i < 4; i += 1) {
     tracker.recordToolAfter({ sessionID: "xf-1", tool: "edit", input: { filePath: `/repo/f${i}.py` }, status: "completed", text: "ok" });
     const note = tracker.recordToolAfter({ sessionID: "xf-1", tool: "shell", input: { command: "pytest -q" }, status: "completed", text: "FAIL" });
-    if (i === 5) assert.match(note, /Session edits are temporarily gated/);
+    if (i === 3) {
+      assert.match(note, /Session edits are temporarily gated/);
+      assert.match(note, /antigravity/);
+    }
   }
   assert.equal(tracker.evaluateGatedEdit("xf-1", "edit", { filePath: "/repo/other.py" }).deny, true);
   assert.equal(tracker.evaluateGatedEdit("xf-1", "write", { filePath: "/tmp/probe.py" }).deny, true);
@@ -2588,11 +2591,11 @@ test("stale checklist nudges model, while-sleep polling is denied, and edit time
   assert.equal(evs.some((e) => e.summary.includes("__tmp_helper__") || e.summary.includes("__system__")), false);
 });
 
-test("self-recovery gates zero-progress /tmp probes at 6 attempts, unlocks via analyst/disproven, and blocks nohup on /tmp probes", () => {
-  // 1. Six exit-0 /tmp probe edit->run cycles gate further /tmp writes while keeping workspace edits allowed
+test("self-recovery gates zero-progress /tmp probes at 3 attempts, unlocks via analyst/disproven, and guards long/multiplied timeouts", () => {
+  // 1. Three exit-0 /tmp probe edit->run cycles gate further /tmp writes while keeping workspace edits allowed
   const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
   let gateNote = null;
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 3; i += 1) {
     tracker.recordToolAfter({
       sessionID: "sr-1",
       tool: "write",
@@ -2607,13 +2610,14 @@ test("self-recovery gates zero-progress /tmp probes at 6 attempts, unlocks via a
       status: "completed",
       text: "done",
     });
-    if (i === 5) gateNote = note;
+    if (i === 2) gateNote = note;
   }
-  assert.match(gateNote, /Temporarily gated \/tmp probe scripts after 6 edit-run cycles/);
+  assert.match(gateNote, /Temporarily gated \/tmp probe scripts after 3 edit-run cycles/);
+  assert.match(gateNote, /antigravity/);
   assert.equal(tracker.evaluateGatedEdit("sr-1", "write", { filePath: "/tmp/probe_7.py" }).deny, true);
   assert.equal(tracker.evaluateGatedEdit("sr-1", "edit", { filePath: "/repo/app.py" }).deny, false);
 
-  // 2. Spawning analyst unlocks /tmp writes and resets counter (5 more cycles stay unlocked)
+  // 2. Spawning analyst unlocks /tmp writes and resets counter (2 more cycles stay unlocked, 3rd re-gates)
   tracker.recordToolAfter({
     sessionID: "sr-1",
     tool: "subagent",
@@ -2622,7 +2626,7 @@ test("self-recovery gates zero-progress /tmp probes at 6 attempts, unlocks via a
     text: "Root cause found",
   });
   assert.equal(tracker.evaluateGatedEdit("sr-1", "write", { filePath: "/tmp/probe_7.py" }).deny, false);
-  for (let i = 0; i < 5; i += 1) {
+  for (let i = 0; i < 2; i += 1) {
     tracker.recordToolAfter({ sessionID: "sr-1", tool: "edit", input: { filePath: "/tmp/probe_7.py" }, status: "completed", text: "ok" });
     tracker.recordToolAfter({ sessionID: "sr-1", tool: "shell", input: { command: "python3 /tmp/probe_7.py" }, status: "completed", text: "ok" });
   }
@@ -2635,7 +2639,7 @@ test("self-recovery gates zero-progress /tmp probes at 6 attempts, unlocks via a
   tracker.recordProgress("sr-1", { action: "disproven", hypothesis: "S0x3f brute force", evidence: "probe8.log" });
   assert.equal(tracker.evaluateGatedEdit("sr-1", "write", { filePath: "/tmp/probe_8.py" }).deny, false);
 
-  // 4. Denies nohup & >180s timeouts on /tmp scratch scripts, allows short <=30s health waits & long workspace runs
+  // 4. Denies nohup & >180s timeouts on /tmp scratch scripts, denies multiplied >300s loops, asks on non-build >300s timeouts
   for (const badCmd of [
     "nohup python3 /tmp/probe8.py > /tmp/p8.log 2>&1 &",
     "cd /tmp && nohup bash -c 'python3 probe8.py' > /tmp/p8.log 2>&1 &",
@@ -2653,19 +2657,36 @@ test("self-recovery gates zero-progress /tmp probes at 6 attempts, unlocks via a
     assert.equal(res.deny, true, `expected deny for: ${longTmpCmd}`);
     assert.match(res.message, /<= 180s/);
   }
+  const multDeny = evaluateShellPermission(
+    "for i in 1 2 3; do CHAR=JEF1056 timeout 900 .venv/bin/python -u progression.py > /tmp/log 2>&1 && break; done; tail -55 /tmp/log",
+    { agent: "build" },
+  );
+  assert.equal(multDeny.deny, true);
+  assert.match(multDeny.message, /900s x 3 = 2700s/);
+
+  const longAsk = evaluateShellPermission("timeout 600 .venv/bin/python -u progression.py", { agent: "build" });
+  assert.equal(longAsk.effect, "ask");
+  assert.equal(longAsk.ask, true);
+  assert.match(longAsk.message, /Long shell timeout/);
+
+  const multAsk = evaluateShellPermission(
+    "for i in $(seq 1 5); do timeout 300 .venv/bin/python -u progression.py > /tmp/log 2>&1; grep -q OK /tmp/log && break; sleep 5; done",
+    { agent: "build" },
+  );
+  assert.equal(multAsk.effect, "ask");
+
   for (const allowedCmd of [
-    "cd /repo && nohup bash -c 'for i in $(seq 1 5); do timeout 300 .venv/bin/python -u progression.py > /tmp/log 2>&1; grep -q OK /tmp/log && break; sleep 5; done' &",
     "timeout 15 bash -c 'until curl -sf http://localhost:3000/health; do sleep 1; done'",
     "timeout 180 python3 /tmp/probe.py",
+    "timeout 120 .venv/bin/python -u progression.py",
     "timeout 600 cargo test",
-    "timeout 600 .venv/bin/python -u progression.py",
   ]) {
-    assert.equal(evaluateShellPermission(allowedCmd, { agent: "build" }).deny, false, `expected allow for: ${allowedCmd}`);
+    assert.equal(evaluateShellPermission(allowedCmd, { agent: "build" }).effect, "allow", `expected allow for: ${allowedCmd}`);
   }
   assert.equal(isPlainFileInspectShell("while true; do sleep 1; done"), false);
   assert.equal(isPlainFileInspectShell("nohup python3 /tmp/a.py &"), false);
 
-  // 5. Reaching alertAttempts (16) nudges autonomous analyst/critic escalation without blocking workspace edits
+  // 5. Reaching alertAttempts (16) nudges autonomous analyst/critic/antigravity escalation without blocking workspace edits
   let alertNote = null;
   for (let i = 0; i < 16; i += 1) {
     tracker.recordToolAfter({ sessionID: "sr-2", tool: "edit", input: { filePath: `/repo/f${i}.py` }, status: "completed", text: "ok" });
@@ -2675,5 +2696,116 @@ test("self-recovery gates zero-progress /tmp probes at 6 attempts, unlocks via a
   assert.match(alertNote, /16 edit-run attempts without reaching a milestone/);
   assert.match(alertNote, /analyst/);
   assert.match(alertNote, /critic/);
+  assert.match(alertNote, /antigravity/);
   assert.equal(tracker.evaluateGatedEdit("sr-2", "edit", { filePath: "/repo/f16.py" }).deny, false);
+});
+
+test("wall-clock stall, missing checklist nudge, masked timeout failure detection, and watchdog onToolBefore", () => {
+  let now = 1_000_000;
+  const stallEvents = [];
+  const tracker = createStuckTracker({
+    directivesPath: null,
+    ledgerPath: null,
+    wallClockStallMs: 15 * 60_000,
+    nowFn: () => now,
+    onEvent: (type, detail) => stallEvents.push({ type, detail }),
+  });
+
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(
+      tracker.recordToolAfter({ sessionID: "wc-1", tool: "read", input: { filePath: "progression.py", offset: i * 40 }, status: "completed", text: "ok" }),
+      null,
+    );
+  }
+  // Masked timeout/rc=124 failure counts as check failure even if trailing `; tail` exits 0
+  tracker.recordToolAfter({
+    sessionID: "wc-1",
+    tool: "edit",
+    input: { filePath: "/repo/progression.py" },
+    status: "completed",
+    text: "ok",
+  });
+  tracker.recordToolAfter({
+    sessionID: "wc-1",
+    tool: "shell",
+    input: { command: "timeout 120 .venv/bin/python -u progression.py > /tmp/c.log 2>&1; tail -10 /tmp/c.log" },
+    status: "completed",
+    text: "attempt 1 failed rc=124\nTimeoutError",
+  });
+  assert.equal(tracker.getSessionState("wc-1").lastCheck?.passed, false);
+
+  // Advance clock past 15m and hit second check failure (>=10 tools, >=2 failures, empty steps) -> triggers missing checklist + wall_clock_stall
+  now += 16 * 60_000;
+  tracker.recordToolAfter({
+    sessionID: "wc-1",
+    tool: "edit",
+    input: { filePath: "/repo/progression.py" },
+    status: "completed",
+    text: "ok",
+  });
+  const stallNote = tracker.recordToolAfter({
+    sessionID: "wc-1",
+    tool: "shell",
+    input: { command: "timeout 120 .venv/bin/python -u progression.py > /tmp/c.log 2>&1; tail -10 /tmp/c.log" },
+    status: "completed",
+    text: "timed out waiting for R0x87",
+  });
+  assert.match(stallNote, /No progress checklist recorded after 10 tool calls/);
+  assert.match(stallNote, /Wall-clock stall \(16m without a milestone/);
+  assert.match(stallNote, /antigravity/);
+  assert.equal(stallEvents.some((e) => e.type === "wall_clock_stall"), true);
+  assert.equal(
+    tracker.recordToolAfter({ sessionID: "wc-1", tool: "read", input: { filePath: "progression.py", offset: 400 }, status: "completed", text: "ok" }),
+    null,
+  );
+
+  tracker.recordToolAfter({
+    sessionID: "wc-1",
+    tool: "antigravity",
+    input: { prompt: "why is progression looping?" },
+    status: "completed",
+    text: "Check kill counter.\n\nconversation: c-1",
+  });
+  now += 5 * 60_000;
+  const afterConsult = tracker.recordToolAfter({
+    sessionID: "wc-1",
+    tool: "shell",
+    input: { command: "timeout 120 .venv/bin/python -u progression.py" },
+    status: "completed",
+    text: "attempt 1 failed rc=1",
+  });
+  assert.equal(afterConsult, null);
+
+  const scheduled = new Map();
+  let seq = 1;
+  const wd = createShellWatchdog({
+    checkinMs: 300_000,
+    setTimer: (fn, ms) => {
+      const id = seq++;
+      scheduled.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: (id) => {
+      scheduled.delete(id);
+    },
+  });
+  wd.recordToolAfter({
+    tool: "shell",
+    status: "completed",
+    text: "Command moved to the background (shell ID: sh_bg1).\nOutput is streaming to: /tmp/sh_bg1.out",
+  });
+  wd.onIdle({
+    sessionID: "s-bg",
+    background: [{ kind: "shell", sessionID: "s-bg", shellID: "sh_bg1", command: "python3 progression.py" }],
+  });
+  assert.equal(scheduled.size, 1);
+
+  wd.onToolBefore({ sessionID: "s-bg", tool: "progress", input: { focus: "Updating" } });
+  wd.onToolBefore({ sessionID: "s-bg", tool: "read", input: { filePath: "a.py" } });
+  wd.onToolBefore({ sessionID: "s-bg", tool: "shell", input: { command: "ls probe_*.py" } });
+  assert.equal(scheduled.size, 1);
+
+  wd.onToolBefore({ sessionID: "s-bg", tool: "shell", input: { command: "tail -20 /tmp/sh_bg1.out" } });
+  assert.equal(scheduled.size, 0);
+  wd.dispose();
 });

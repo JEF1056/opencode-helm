@@ -430,7 +430,13 @@ export default {
     await ctx.tool.hook("execute.before", (event) => {
       if (!event) return;
       try {
-        if (event.sessionID) shellWatchdog.cancelSession(event.sessionID);
+        if (event.sessionID) {
+          shellWatchdog.onToolBefore({
+            sessionID: event.sessionID,
+            tool: event.tool,
+            input: event.input,
+          });
+        }
       } catch {
         // Fail open.
       }

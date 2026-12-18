@@ -251,6 +251,32 @@ function extractTimeoutSeconds(stripped) {
   return maxSecs;
 }
 
+function extractLoopMultiplier(stripped) {
+  let maxMult = 1;
+  const seqRe = /\bfor\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+\$\(\s*seq\s+(?:\d+\s+)?(\d+)\s*\)/g;
+  let m;
+  while ((m = seqRe.exec(stripped)) !== null) {
+    const n = Number.parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > maxMult) maxMult = n;
+  }
+  const braceRe = /\bfor\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+\{(\d+)\.\.(\d+)\}/g;
+  while ((m = braceRe.exec(stripped)) !== null) {
+    const a = Number.parseInt(m[1], 10);
+    const b = Number.parseInt(m[2], 10);
+    const n = Math.abs(b - a) + 1;
+    if (Number.isFinite(n) && n > maxMult) maxMult = n;
+  }
+  const listRe = /\bfor\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+([^;\n$({]+);/g;
+  while ((m = listRe.exec(stripped)) !== null) {
+    const items = m[1].trim().split(/\s+/).filter(Boolean);
+    if (items.length >= 2 && items.length > maxMult) maxMult = items.length;
+  }
+  return maxMult;
+}
+
+const LONG_BUILD_RE =
+  /\b(?:cargo|cmake|xcodebuild|make|ninja|docker|podman|brew|npm\s+install|pip\s+install|uv\s+sync|git\s+clone|rsync)\b/;
+
 function stripHeredocs(command) {
   return command.replace(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[^\n]*\n[\s\S]*?\n\s*\1(?:\s|$)/g, "<<HEREDOC ");
 }
@@ -790,6 +816,16 @@ export function evaluateShellPermission(command, options = {}) {
       message: `[helm] Keep /tmp scratch script timeouts <= 180s (got ${timeoutSec}s). Bound the script's iterations instead of raising the timeout, or move a real long-running job into the workspace.`,
     };
   }
+  const loopMult = extractLoopMultiplier(stripped);
+  const effectiveTimeoutSec = timeoutSec * loopMult;
+  if (loopMult >= 2 && timeoutSec > 300) {
+    return {
+      effect: "deny",
+      deny: true,
+      ask: false,
+      message: `[helm] Do not wrap long timeouts (${timeoutSec}s x ${loopMult} = ${effectiveTimeoutSec}s) in a shell retry loop. Cap per-attempt timeout <= 180s and add an explicit inner iteration/room cap instead.`,
+    };
+  }
   const segments = splitShellSegments(stripped);
 
   // Group into pipelines (segments joined by `|`)
@@ -806,6 +842,17 @@ export function evaluateShellPermission(command, options = {}) {
   if (currentPipeline.length) pipelines.push(currentPipeline);
 
   let wrappedAsk = null;
+  if (
+    !LONG_BUILD_RE.test(stripped) &&
+    (timeoutSec > 300 || (loopMult >= 2 && effectiveTimeoutSec > 360))
+  ) {
+    wrappedAsk = {
+      effect: "ask",
+      deny: false,
+      ask: true,
+      message: `[helm] Long shell timeout (${effectiveTimeoutSec}s > 300s) requires explicit user approval. Bound script iterations (e.g. MAX_ROOMS / RUNS=1, timeout <= 180s) or confirm if this is an intentional long run.`,
+    };
+  }
   for (const pipe of pipelines) {
     for (const seg of pipe) {
       if (DIAGNOSTIC_VERBS.has(seg.verb) && hasStderrNullRedirect(seg.text)) {
@@ -1021,7 +1068,7 @@ export function isPlainFileInspectShell(command) {
  * Create a per-session sliding-window stuck, circuit-breaker, compaction, and quality-tip tracker.
  */
 const CHECK_FAILURE_RE =
-  /\b(FAIL|FAILED|FAILURE|AssertionError|Traceback|Segmentation fault|fatal error|command not found|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*)\b/i;
+  /(?:\b(?:FAIL|FAILED|FAILURE|AssertionError|Traceback|TimeoutError|timed out|Segmentation fault|fatal error|command not found|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*)\b|\brc\s*[:=]\s*[1-9]\d*\b)/i;
 const CHECK_PASS_CMD_RE =
   /\b(test\.sh|build\.sh|pytest|vitest|jest|mocha|cargo\s+(?:test|build|check)|go\s+test|npm\s+(?:test|run\s+(?:test|build))|swift\s+(?:test|build)|node\s+--test)\b/i;
 const BUILD_OR_TEST_CMD_RE =
@@ -1294,6 +1341,7 @@ export function createStuckTracker({
   ledgerPath = undefined,
   commandTemplates = [],
   criticChildTtlMs = DEFAULT_CRITIC_CHILD_TTL_MS,
+  wallClockStallMs = 15 * 60_000,
   nowFn = Date.now,
   checkpointAttempts = 8,
   alertAttempts = 16,
@@ -1572,6 +1620,7 @@ export function createStuckTracker({
       gatedTargets,
       gateCount: gatedTargets.size,
       consecutiveCheckFailures: 0,
+      failedCheckTargets: new Set(),
       tmpAttemptsSinceProgress: 0,
       awaitingCheckTarget: null,
       pendingAttemptAfterEdit: false,
@@ -1587,6 +1636,9 @@ export function createStuckTracker({
       seqEditCount: 0,
       toolsSinceProgress,
       progressUpdatedAt,
+      lastProgressMs: nowFn(),
+      wallClockStallNudgedAtMs: 0,
+      missingChecklistNudged: steps.length > 0 || plan.milestones.length > 0,
       directives: loadPersistedDirectives(sessionID),
       activeCriticChildren: new Map(),
       lastNudgeByType: Object.create(null),
@@ -1870,6 +1922,7 @@ export function createStuckTracker({
     s.gatedTargets.clear();
     s.breakerTripsByTarget.clear();
     s.consecutiveCheckFailures = 0;
+    s.failedCheckTargets.clear();
     s.seqEditFile = null;
     s.seqEditCount = 0;
     delete s.lastNudgeByType.repeated_errors;
@@ -1916,7 +1969,7 @@ export function createStuckTracker({
       lines.push(`Pinned constraint (${dirs.length} total): ${latest}`);
     }
     lines.push(
-      'Stop iterating the same approach: invoke `critic` or `analyst` with raw primary evidence to challenge your assumptions, record what was disproven via `progress({ action: "disproven", ... })`, or pivot to another requirement.',
+      'Stop iterating the same approach: invoke `critic`, `analyst`, or `antigravity` (external second opinion) with raw primary evidence to challenge your assumptions, record what was disproven via `progress({ action: "disproven", ... })`, or pivot to another requirement.',
     );
     const hasOpenStep = s.steps.some((st) => st.status === "in_progress" || st.status === "pending");
     if (hasOpenStep && s.toolsSinceProgress >= 10) {
@@ -1977,6 +2030,8 @@ export function createStuckTracker({
     s.reached.push(entry);
     s.attemptsSinceProgress = 0;
     s.tmpAttemptsSinceProgress = 0;
+    s.lastProgressMs = nowFn();
+    s.wallClockStallNudgedAtMs = 0;
     s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
     s.alertAttemptsFired = false;
     s.stopBudgetNudged = false;
@@ -2050,6 +2105,9 @@ export function createStuckTracker({
       if (changed) {
         s.toolsSinceProgress = 0;
         s.progressUpdatedAt = nowIso();
+        if (s.steps.length > 0 || s.plan.milestones.length > 0) {
+          s.missingChecklistNudged = true;
+        }
         s.hasActivity = true;
         notifyStateChange(sessionID, s);
       }
@@ -2082,6 +2140,9 @@ export function createStuckTracker({
       }));
       s.toolsSinceProgress = 0;
       s.progressUpdatedAt = tsNow;
+      if (s.steps.length > 0 || s.plan.milestones.length > 0) {
+        s.missingChecklistNudged = true;
+      }
       s.hasActivity = true;
       pushEvolution(s, "milestone", `Plan updated (${milestones.length} milestone(s))`, check ?? undefined);
       notifyStateChange(sessionID, s);
@@ -2147,7 +2208,10 @@ export function createStuckTracker({
         s.breakerTripsByTarget.clear();
         s.gatedTargets.clear();
         s.consecutiveCheckFailures = 0;
+        s.failedCheckTargets.clear();
         s.tmpAttemptsSinceProgress = 0;
+        s.lastProgressMs = nowFn();
+        s.wallClockStallNudgedAtMs = 0;
         s.awaitingCheckTarget = null;
         delete s.lastNudgeByType.circuit_breaker;
         pushEvolution(s, "disproven", `Disproven: ${hypothesis}`, evidence || undefined);
@@ -2244,7 +2308,10 @@ export function createStuckTracker({
       s.breakerTripsByTarget.clear();
       s.gatedTargets.clear();
       s.consecutiveCheckFailures = 0;
+      s.failedCheckTargets.clear();
       s.tmpAttemptsSinceProgress = 0;
+      s.lastProgressMs = nowFn();
+      s.wallClockStallNudgedAtMs = 0;
       s.awaitingCheckTarget = null;
       delete s.lastNudgeByType.circuit_breaker;
       delete s.lastNudgeByType.micro_edit_tip;
@@ -2420,13 +2487,13 @@ export function createStuckTracker({
         if (s.awaitingCheckTarget === "__tmp_helper__") {
           s.tmpAttemptsSinceProgress += 1;
           if (
-            s.tmpAttemptsSinceProgress >= 6 &&
+            s.tmpAttemptsSinceProgress >= 3 &&
             normalizedGateMode !== "advisory" &&
             !s.gatedTargets.has("__tmp_helper__")
           ) {
             s.gatedTargets.add("__tmp_helper__");
             s.gateCount += 1;
-            pushEvolution(s, "gate", "Gated tmp probe scripts after 6 zero-progress attempts");
+            pushEvolution(s, "gate", "Gated tmp probe scripts after 3 zero-progress attempts");
             stateMutated = true;
             onEvent?.("circuit_breaker_gate", {
               sessionID,
@@ -2435,7 +2502,7 @@ export function createStuckTracker({
               gateMode: normalizedGateMode,
             });
             extraTips.push(
-              `[helm] Temporarily gated /tmp probe scripts after ${s.tmpAttemptsSinceProgress} edit-run cycles without a reached milestone or diagnosis. Stop writing new /tmp probes — spawn read-only \`analyst\` (fresh context on primary source/logs) or \`critic\` (to falsify your premise), or record what was ruled out via \`progress({ action: "disproven", hypothesis, evidence })\` to unlock.`,
+              `[helm] Temporarily gated /tmp probe scripts after ${s.tmpAttemptsSinceProgress} edit-run cycles without a reached milestone or diagnosis. Stop writing new /tmp probes — spawn read-only \`analyst\` (fresh context on primary source/logs), invoke \`critic\` (to falsify your premise), or consult \`antigravity\` (external second opinion), or record what was ruled out via \`progress({ action: "disproven", hypothesis, evidence })\` to unlock.`,
             );
           }
         }
@@ -2465,6 +2532,8 @@ export function createStuckTracker({
       if (declaredCheck && isCheckRun && !isCheckFailure && matchesDeclaredCheck(cmd, declaredCheck)) {
         s.attemptsSinceProgress = 0;
         s.tmpAttemptsSinceProgress = 0;
+        s.lastProgressMs = nowFn();
+        s.wallClockStallNudgedAtMs = 0;
         s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
         s.alertAttemptsFired = false;
         s.stopBudgetNudged = false;
@@ -2472,14 +2541,17 @@ export function createStuckTracker({
         s.breakerTripsByTarget.clear();
         s.fixCycles.clear();
         s.consecutiveCheckFailures = 0;
+        s.failedCheckTargets.clear();
         delete s.lastNudgeByType.circuit_breaker;
         stateMutated = true;
       }
 
       if (isCheckRun && isCheckFailure) {
         s.consecutiveCheckFailures += 1;
+        if (s.awaitingCheckTarget) s.failedCheckTargets.add(s.awaitingCheckTarget);
       } else if (isCheckRun && isCheckPass) {
         s.consecutiveCheckFailures = 0;
+        s.failedCheckTargets.clear();
       }
 
       if (s.awaitingCheckTarget && isCheckFailure) {
@@ -2503,7 +2575,39 @@ export function createStuckTracker({
             `[helm] Progress checklist is stale (${s.toolsSinceProgress} tools since last update; open step: "${openStep.title}"). Call progress({ focus, steps }) to refresh your checklist or mark completed steps.`,
           );
         }
+      } else if (
+        !s.missingChecklistNudged &&
+        (isFix || isCheckRun) &&
+        s.steps.length === 0 &&
+        s.plan.milestones.length === 0 &&
+        s.runSteps >= 10 &&
+        (s.consecutiveCheckFailures >= 2 || (s.attemptsSinceProgress >= 5 && s.lastCheck?.passed !== true))
+      ) {
+        s.missingChecklistNudged = true;
+        extraTips.push(
+          `[helm] No progress checklist recorded after ${s.runSteps} tool calls. Call progress({ goal, focus, steps }) so progress and disproven hypotheses stay tracked.`,
+        );
       }
+    }
+
+    const nowMsVal = nowFn();
+    if (
+      wallClockStallMs > 0 &&
+      nowMsVal - s.lastProgressMs >= wallClockStallMs &&
+      (s.consecutiveCheckFailures >= 2 || s.attemptsSinceProgress >= 3) &&
+      nowMsVal - s.wallClockStallNudgedAtMs >= wallClockStallMs
+    ) {
+      s.wallClockStallNudgedAtMs = nowMsVal;
+      const elapsedMin = Math.max(1, Math.round((nowMsVal - s.lastProgressMs) / 60_000));
+      onEvent?.("wall_clock_stall", {
+        sessionID,
+        elapsedMin,
+        attemptsSinceProgress: s.attemptsSinceProgress,
+        consecutiveCheckFailures: s.consecutiveCheckFailures,
+      });
+      extraTips.push(
+        `[helm] Wall-clock stall (${elapsedMin}m without a milestone; ${s.attemptsSinceProgress} attempts, ${s.consecutiveCheckFailures} consecutive check failures). Stop running slow live retries — invoke \`analyst\` (raw files/logs) or \`antigravity\` (external second opinion), and record ruled-out ideas via \`progress({ action: "disproven", ... })\`.`,
+      );
     }
 
     if (checkpointAttempts > 0 && s.attemptsSinceProgress >= s.nextCheckpointAt) {
@@ -2525,7 +2629,7 @@ export function createStuckTracker({
         totalAttempts: s.totalAttempts,
       });
       extraTips.push(
-        `[helm] ${s.attemptsSinceProgress} edit-run attempts without reaching a milestone. Break the loop yourself: spawn read-only \`analyst\` in a fresh context with raw primary files/logs to find the missing invariant, or invoke \`critic\` with your hypothesis and disproven list before making another edit.`,
+        `[helm] ${s.attemptsSinceProgress} edit-run attempts without reaching a milestone. Break the loop yourself: spawn read-only \`analyst\` in a fresh context with raw primary files/logs to find the missing invariant, invoke \`critic\` with your hypothesis and disproven list, or consult \`antigravity\` (external second opinion) before making another edit.`,
       );
     }
 
@@ -2553,16 +2657,17 @@ export function createStuckTracker({
     };
 
     const maybeArmSessionSpinGate = () => {
+      const crossFileSpin = s.consecutiveCheckFailures >= 4 && s.failedCheckTargets.size >= 2;
       if (
         !isCheckFailure ||
         s.gatedTargets.has("__session__") ||
-        !((s.consecutiveCheckFailures >= 6 && s.gatedTargets.size === 0) || s.consecutiveCheckFailures >= 7)
+        !((crossFileSpin && s.gatedTargets.size === 0) || s.consecutiveCheckFailures >= 7)
       ) {
         return null;
       }
       s.gatedTargets.add("__session__");
       s.gateCount += 1;
-      pushEvolution(s, "gate", "Gated edits after 6+ consecutive failed checks");
+      pushEvolution(s, "gate", "Gated edits after 4+ consecutive failed checks");
       stateMutated = true;
       onEvent?.("circuit_breaker_gate", {
         sessionID,
@@ -2571,8 +2676,8 @@ export function createStuckTracker({
         gateMode: normalizedGateMode,
       });
       return normalizedGateMode === "advisory"
-        ? `[helm] Advisory: ${s.consecutiveCheckFailures} consecutive check failures — pause editing and invoke \`critic\` or \`analyst\` with raw primary evidence, or record \`progress({ action: "disproven", ... })\`.`
-        : `[helm] Session edits are temporarily gated after ${s.consecutiveCheckFailures} consecutive failed checks. Invoke \`critic\` or \`analyst\` with raw primary evidence, log \`progress\` (\`disproven\` or \`reached\`), or pass the declared check.`;
+        ? `[helm] Advisory: ${s.consecutiveCheckFailures} consecutive check failures — pause editing and invoke \`critic\`, \`analyst\`, or \`antigravity\` (external second opinion) with raw primary evidence, or record \`progress({ action: "disproven", ... })\`.`
+        : `[helm] Session edits are temporarily gated after ${s.consecutiveCheckFailures} consecutive failed checks. Invoke \`critic\`, \`analyst\`, or \`antigravity\` (external second opinion) with raw primary evidence, log \`progress\` (\`disproven\` or \`reached\`), or pass the declared check.`;
     };
 
     // 1. 3-Strikes circuit breaker (highest priority)
@@ -2613,15 +2718,15 @@ export function createStuckTracker({
       const sessionNotice = maybeArmSessionSpinGate();
       const gateNotice = newlyGated.length
         ? normalizedGateMode === "advisory"
-          ? ` (Advisory: "${newlyGated.join('", "')}" hit 2+ 3-strikes trips — consider \`critic\`, \`analyst\`, or \`progress\`.)`
-          : ` Edits to "${newlyGated.join('", "')}" are now temporarily gated until you invoke \`critic\` or \`analyst\`, log \`progress\`, or pass the declared check.`
+          ? ` (Advisory: "${newlyGated.join('", "')}" hit 2+ 3-strikes trips — consider \`critic\`, \`analyst\`, \`antigravity\`, or \`progress\`.)`
+          : ` Edits to "${newlyGated.join('", "')}" are now temporarily gated until you invoke \`critic\`, \`analyst\`, or \`antigravity\`, log \`progress\`, or pass the declared check.`
         : "";
       const extraSession = sessionNotice ? `\n\n${sessionNotice}` : "";
       const thirdGateNote = hitThirdGate ? `\n\n${buildCheckinNote(s, sessionID)}` : "";
       return finalize(
         "[helm] 3-strikes circuit breaker: stop patching and do NOT rationalize residual symptoms. " +
           "List disproven hypotheses plus 2 competing hypotheses in a different subsystem/layer, " +
-          `or hand off only (symptom + raw evidence + disproven list) to the fresh-context \`critic\` or \`analyst\` subagent.${gateNotice}${extraSession}${thirdGateNote}`,
+          `or hand off only (symptom + raw evidence + disproven list) to \`critic\`, \`analyst\`, or \`antigravity\` (external second opinion).${gateNotice}${extraSession}${thirdGateNote}`,
       );
     }
 
@@ -2715,15 +2820,15 @@ export function createStuckTracker({
         deny: true,
         message:
           `[helm] Temporarily gated edits to "${label}" after repeated failed or inconclusive edit-check cycles. ` +
-          "Stop patching it blindly — invoke `critic` or `analyst` in a fresh context, log `progress` (`reached` or `disproven`), or pass the declared check.",
+          "Stop patching it blindly — invoke `critic`, `analyst`, or `antigravity` (external second opinion), log `progress` (`reached` or `disproven`), or pass the declared check.",
       };
     }
     if (isCodeTarget && s.gatedTargets.has("__session__")) {
       return {
         deny: true,
         message:
-          "[helm] Session edits are temporarily gated after 6+ consecutive failed checks. " +
-          "Invoke `critic` or `analyst` with raw primary evidence, log `progress` (`disproven` or `reached`), or pass the declared check.",
+          "[helm] Session edits are temporarily gated after 4+ consecutive failed checks. " +
+          "Invoke `critic`, `analyst`, or `antigravity` (external second opinion) with raw primary evidence, log `progress` (`disproven` or `reached`), or pass the declared check.",
       };
     }
     return { deny: false };
@@ -3093,6 +3198,22 @@ export function createShellWatchdog({
     }
   }
 
+  function onToolBefore({ sessionID, tool, input } = {}) {
+    if (!sessionID || tool !== "shell") return;
+    const entry = pendingBySession.get(sessionID);
+    if (!entry) return;
+    const cmd = typeof input?.command === "string" ? input.command : "";
+    if (!cmd) return;
+    const outPath = shellOutPaths.get(entry.shellID);
+    if (
+      /\b(?:kill|pkill|killall)\b/.test(cmd) ||
+      cmd.includes(entry.shellID) ||
+      (outPath && cmd.includes(outPath))
+    ) {
+      cancelSession(sessionID);
+    }
+  }
+
   function onIdle({ sessionID, background } = {}) {
     if (!sessionID || checkinMs <= 0 || !Array.isArray(background)) {
       cancelSession(sessionID);
@@ -3141,6 +3262,7 @@ export function createShellWatchdog({
 
   return {
     recordToolAfter,
+    onToolBefore,
     onIdle,
     cancelSession,
     cancelShell,
