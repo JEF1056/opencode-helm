@@ -768,6 +768,18 @@ function extractWrappedCommand(verb, tokens) {
   return null;
 }
 
+function isDetachedBackgroundShell(stripped) {
+  if (/(?:^|[\s;&|])(?:nohup|disown|setsid)\b/.test(stripped)) return true;
+  if (/\bwait\b/.test(stripped)) return false;
+  const cleaned = stripped
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/\d*>&[0-9-]+/g, " ")
+    .replace(/&>>?/g, " ")
+    .replace(/&&/g, " ");
+  return /(?:^|[^&])&(?:\s*(?:$|\n|;|echo\b|printf\b))/.test(cleaned);
+}
+
 /**
  * Evaluate whether a shell command hides diagnostic stderr, blindly slices profiler output,
  * mutates state from a read-only agent, or performs a high-risk host mutation.
@@ -953,6 +965,16 @@ export function evaluateShellPermission(command, options = {}) {
         }
       }
     }
+  }
+
+  if (_depth === 0 && !/^\s*ssh\b/.test(stripped) && isDetachedBackgroundShell(stripped)) {
+    return {
+      effect: "deny",
+      deny: true,
+      ask: false,
+      message:
+        "[helm] Do not detach background processes with nohup/disown/setsid or `&` (they are invisible to OpenCode's shell tracker and will not notify you when finished). Run the command directly with `background: true` (omit `timeout` for long builds/daemons).",
+    };
   }
 
   const highRisk = evaluateHighRiskHostMutation(command, pipelines);

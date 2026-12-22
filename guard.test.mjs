@@ -3338,3 +3338,26 @@ test("ses_d63840 fixes: CHECK_FAILURE_RE, bun check unlock, and shell in-place e
     false,
   );
 });
+
+test("evaluateShellPermission blocks detached background shells while allowing tracked/waited/remote forms", () => {
+  for (const cmd of [
+    `export PATH="$HOME/.bun/bin:$PATH"\ncd /repo && nohup env OPENCODE_RUNE_VERSION=2.6.6 apps/desktop/scripts/build-app.sh /tmp/out > /tmp/build.log 2>&1 &\necho "started pid $!"`,
+    "python3 all_farm.py > /tmp/f.log 2>&1 &",
+    "setsid python3 worker.py",
+    "python3 worker.py & disown",
+  ]) {
+    const res = evaluateShellPermission(cmd, { agent: "build" });
+    assert.equal(res.deny, true, `expected deny for: ${cmd}`);
+    assert.match(res.message, /background: true/);
+  }
+  for (const cmd of [
+    "cmd1 & cmd2 & wait",
+    "cargo check 2>&1 | tail -5",
+    "git status && git diff",
+    'curl "https://example.com?a=1&b=2"',
+    'ssh ml-1 "nohup python3 job.py >/tmp/j.log 2>&1 &"',
+  ]) {
+    const res = evaluateShellPermission(cmd, { agent: "build" });
+    assert.equal(res.deny, false, `expected allow for: ${cmd}, got: ${res.message}`);
+  }
+});
