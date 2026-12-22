@@ -14,6 +14,7 @@ import {
   autoBoundReadInput,
   buildSubagentGuidance,
   captureGitSnapshot,
+  createAutomationChecker,
   createSessionModeTracker,
   createShellWatchdog,
   createStuckTracker,
@@ -31,6 +32,7 @@ import {
   pruneLedgerFiles,
   redactSecrets,
   resolveShellCheckinMs,
+  resolveShellRepeatMs,
   stripCommandTemplate,
 } from "./guard.mjs";
 
@@ -3068,4 +3070,193 @@ test("session audit regressions: cd/git/py_compile non-checks, diff_tip filename
   });
   assert.equal(events.some((e) => e.type === "diff_tip" && e.sessionID === "reg-2"), false);
   assert.equal(archiveNudge, null);
+});
+
+test("Fix 1: watcher milestones verify active automation and shell watchdog persists + adapts to automation state", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "helm-fix1-"));
+  try {
+    // 1. Real read-only createAutomationChecker against a temp sqlite3 DB
+    const dbPath = path.join(tmpDir, "opencode.db");
+    execFileSync("sqlite3", [
+      dbPath,
+      "CREATE TABLE automation (id TEXT PRIMARY KEY, session_id TEXT, status TEXT);" +
+        "INSERT INTO automation VALUES ('a1', 's_watched', 'active'), ('a2', 's_paused', 'paused');",
+    ]);
+    const realChecker = createAutomationChecker({ dbPath });
+    assert.equal(realChecker("s_watched"), true);
+    assert.equal(realChecker("s_paused"), false);
+    assert.equal(realChecker("s_missing"), false);
+    assert.equal(realChecker("bad;id"), null);
+    assert.equal(createAutomationChecker({ dbPath: path.join(tmpDir, "missing.db") })("s_watched"), null);
+
+    // 2. recordProgress blocks done/reached on watcher milestones when hasActiveAutomation returns false
+    const ledgerDir = path.join(tmpDir, "ledger");
+    const events = [];
+    let autoState = false;
+    const tracker = createStuckTracker({
+      ledgerDir,
+      directivesPath: null,
+      hasActiveAutomation: () => autoState,
+      onEvent: (type, detail) => events.push({ type, ...detail }),
+    });
+
+    const updateBlocked = tracker.recordProgress("s1", {
+      steps: [{ title: "Verify watcher automation (10-15m)", status: "done", note: "done" }],
+    });
+    assert.match(updateBlocked, /Cannot mark "Verify watcher automation \(10-15m\)" done: no active automation/);
+    assert.equal(tracker.getSessionState("s1").steps[0].status, "in_progress");
+    assert.equal(tracker.getSessionState("s1").reached.length, 0);
+    assert.equal(events.filter((e) => e.type === "watcher_milestone_unverified").length, 1);
+
+    const reachedBlocked = tracker.recordProgress("s1", {
+      action: "reached",
+      milestone: "Start monitoring cron",
+      evidence: "set",
+    });
+    assert.match(reachedBlocked, /Cannot mark "Start monitoring cron" done: no active automation/);
+    assert.equal(tracker.getSessionState("s1").reached.length, 0);
+    assert.equal(events.filter((e) => e.type === "watcher_milestone_unverified").length, 2);
+
+    autoState = true;
+    tracker.recordProgress("s1", {
+      steps: [{ title: "Verify watcher automation (10-15m)", status: "done", note: "active" }],
+    });
+    assert.equal(tracker.getSessionState("s1").steps[0].status, "done");
+    assert.equal(tracker.getSessionState("s1").reached.length, 1);
+
+    autoState = null;
+    tracker.recordProgress("s1", {
+      action: "reached",
+      milestone: "Backup watcher verified",
+      evidence: "fail-open",
+    });
+    assert.equal(tracker.getSessionState("s1").reached.length, 2);
+
+    // 3. resolveShellRepeatMs defaults and overrides
+    assert.equal(resolveShellRepeatMs({}, {}), 900_000);
+    assert.equal(resolveShellRepeatMs({ shellRepeatSeconds: 120 }, {}), 120_000);
+    assert.equal(resolveShellRepeatMs({}, { OPENCODE_HELM_SHELL_REPEAT_SEC: "0" }), 0);
+
+    // Fake timer harness for watchdog tests
+    const makeTimers = () => {
+      let nextId = 1;
+      const active = new Map();
+      return {
+        active,
+        setTimer(fn, ms) {
+          const id = nextId++;
+          active.set(id, { fn, ms });
+          return { id, unref() {} };
+        },
+        clearTimer(handle) {
+          if (handle) active.delete(handle.id);
+        },
+      };
+    };
+
+    // 4. Suppress shell_checkin when hasActiveAutomation returns true
+    const tWatched = makeTimers();
+    const cWatched = [];
+    const wdWatched = createShellWatchdog({
+      checkinMs: 300_000,
+      hasActiveAutomation: () => true,
+      onCheckin: (ev) => cWatched.push(ev),
+      setTimer: tWatched.setTimer,
+      clearTimer: tWatched.clearTimer,
+    });
+    wdWatched.onIdle({
+      sessionID: "s_w",
+      background: [{ kind: "shell", sessionID: "s_w", shellID: "sh_1", command: "python3 farm.py" }],
+    });
+    assert.equal(tWatched.active.size, 0);
+    assert.equal(cWatched.length, 0);
+
+    // 5. Persist checkedShellIDs across tracker + watchdog reload (fail-open null => no duplicate check-in)
+    const tReload = makeTimers();
+    const cReload = [];
+    const wd1 = createShellWatchdog({
+      checkinMs: 300_000,
+      hasActiveAutomation: () => null,
+      isShellChecked: tracker.isShellChecked,
+      markShellChecked: tracker.markShellChecked,
+      onCheckin: (ev) => cReload.push(ev),
+      setTimer: tReload.setTimer,
+      clearTimer: tReload.clearTimer,
+    });
+    wd1.onIdle({
+      sessionID: "s_p",
+      background: [{ kind: "shell", sessionID: "s_p", shellID: "sh_persist", command: "python3 farm.py" }],
+    });
+    assert.equal(tReload.active.size, 1);
+    const first = [...tReload.active.values()][0];
+    assert.equal(first.ms, 300_000);
+    first.fn();
+    tReload.active.clear();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cReload.length, 1);
+    assert.equal(tracker.isShellChecked("s_p", "sh_persist"), true);
+
+    const trackerReloaded = createStuckTracker({
+      ledgerDir,
+      directivesPath: null,
+      hasActiveAutomation: () => null,
+    });
+    assert.equal(trackerReloaded.isShellChecked("s_p", "sh_persist"), true);
+    const wd2 = createShellWatchdog({
+      checkinMs: 300_000,
+      hasActiveAutomation: () => null,
+      isShellChecked: trackerReloaded.isShellChecked,
+      markShellChecked: trackerReloaded.markShellChecked,
+      onCheckin: (ev) => cReload.push(ev),
+      setTimer: tReload.setTimer,
+      clearTimer: tReload.clearTimer,
+    });
+    wd2.onIdle({
+      sessionID: "s_p",
+      background: [{ kind: "shell", sessionID: "s_p", shellID: "sh_persist", command: "python3 farm.py" }],
+    });
+    assert.equal(tReload.active.size, 0);
+    assert.equal(cReload.length, 1);
+
+    // 6. Re-arm at repeatUnwatchedMs when hasActiveAutomation returns false and include missing-automation note
+    const tUnwatched = makeTimers();
+    const cUnwatched = [];
+    const wdUnwatched = createShellWatchdog({
+      checkinMs: 300_000,
+      repeatUnwatchedMs: 900_000,
+      hasActiveAutomation: () => false,
+      isShellChecked: trackerReloaded.isShellChecked,
+      markShellChecked: trackerReloaded.markShellChecked,
+      onCheckin: (ev) => cUnwatched.push(ev),
+      setTimer: tUnwatched.setTimer,
+      clearTimer: tUnwatched.clearTimer,
+    });
+    wdUnwatched.onIdle({
+      sessionID: "s_u",
+      background: [{ kind: "shell", sessionID: "s_u", shellID: "sh_unwatched", command: "python3 farm.py" }],
+    });
+    assert.equal(tUnwatched.active.size, 1);
+    const initial = [...tUnwatched.active.values()][0];
+    assert.equal(initial.ms, 300_000);
+    initial.fn();
+    tUnwatched.active.clear();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cUnwatched.length, 1);
+    assert.match(cUnwatched[0].text, /No active automation is monitoring this session/);
+
+    // Subsequent idle re-arms at repeatUnwatchedMs (900s) instead of going permanently silent
+    wdUnwatched.onIdle({
+      sessionID: "s_u",
+      background: [{ kind: "shell", sessionID: "s_u", shellID: "sh_unwatched", command: "python3 farm.py" }],
+    });
+    assert.equal(tUnwatched.active.size, 1);
+    const repeat = [...tUnwatched.active.values()][0];
+    assert.equal(repeat.ms, 900_000);
+    repeat.fn();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cUnwatched.length, 2);
+    assert.match(cUnwatched[1].text, /No active automation is monitoring this session/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

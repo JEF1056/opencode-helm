@@ -5,6 +5,7 @@ import {
   PRUNED_OPENCODE_SKILLS,
   appendNudgeToResult,
   autoBoundReadInput,
+  createAutomationChecker,
   createSessionModeTracker,
   createShellWatchdog,
   createStuckTracker,
@@ -19,6 +20,7 @@ import {
   pruneLedgerFiles,
   redactValue,
   resolveShellCheckinMs,
+  resolveShellRepeatMs,
 } from "./guard.mjs";
 import { createAntigravityTool } from "./advisor.mjs";
 import { HELM_RPC } from "./rpc-contract.mjs";
@@ -126,6 +128,9 @@ export default {
     let emitRpcUpdated = () => {};
     const commandTemplates = loadCommandTemplates(ctx.options?.configPath);
     const maxParallelSubagents = ctx.options?.maxParallelSubagents ?? 3;
+    const hasActiveAutomation =
+      ctx.options?.hasActiveAutomation ??
+      createAutomationChecker({ dbPath: ctx.options?.opencodeDbPath });
     const tracker = createStuckTracker({
       directivesDir,
       directivesPath: ctx.options?.directivesPath,
@@ -138,6 +143,7 @@ export default {
       stopMode: ctx.options?.stopMode ?? "ask",
       gateMode: ctx.options?.gateMode ?? "soft",
       maxParallelSubagents,
+      hasActiveAutomation,
       onStateChange: (sid) => emitRpcUpdated(sid),
       onEvent: (type, detail) => {
         const { sessionID: sid, ...rest } = detail || {};
@@ -171,8 +177,13 @@ export default {
     }
     const modeTracker = createSessionModeTracker();
     const shellCheckinMs = resolveShellCheckinMs(ctx.options, process.env);
+    const shellRepeatMs = resolveShellRepeatMs(ctx.options, process.env);
     const shellWatchdog = createShellWatchdog({
       checkinMs: shellCheckinMs,
+      repeatUnwatchedMs: shellRepeatMs,
+      hasActiveAutomation,
+      isShellChecked: tracker.isShellChecked,
+      markShellChecked: tracker.markShellChecked,
       onCheckin: async ({ sessionID, shellID, command, elapsedSec, text }) => {
         logGuardEvent("shell_checkin", { shellID, elapsedSec, command }, sessionID, lastModelBySession);
         if (typeof ctx.session?.synthetic === "function") {

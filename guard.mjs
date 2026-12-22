@@ -1394,7 +1394,10 @@ export function createStuckTracker({
   gateMode = "soft",
   maxParallelSubagents = 3,
   gitSnapshotFn = captureGitSnapshot,
+  hasActiveAutomation = null,
 } = {}) {
+  const MAX_CHECKED_SHELL_IDS = 50;
+  const WATCHER_MILESTONE_RE = /\b(?:watcher|automation|monitor(?:ing)?\s+(?:automation|timer|cron)|cron)\b/i;
   const sessions = new Map();
   const resolvedDirectivesDir = directivesPath === null ? null : (directivesDir ?? (typeof directivesPath === "string" ? directivesPath : null));
   const resolvedLedgerDir = ledgerPath === null ? null : (ledgerDir ?? (typeof ledgerPath === "string" ? ledgerPath : null));
@@ -1580,6 +1583,7 @@ export function createStuckTracker({
           }
         : null,
       gatedTargets: [...s.gatedTargets].map((t) => maskPrivateTags(t)),
+      checkedShellIDs: [...s.checkedShellIDs].slice(-MAX_CHECKED_SHELL_IDS),
       compactionCount: s.compactionCount,
       seenCompactionIds: [...s.seenCompactionIds],
       toolsSinceProgress: s.toolsSinceProgress,
@@ -1641,6 +1645,11 @@ export function createStuckTracker({
     const attemptsSinceProgress = Number.isFinite(l?.attemptsSinceProgress) ? l.attemptsSinceProgress : 0;
     const totalAttempts = Number.isFinite(l?.totalAttempts) ? l.totalAttempts : 0;
     const gatedTargets = new Set(Array.isArray(l?.gatedTargets) ? l.gatedTargets : []);
+    const checkedShellIDs = new Set(
+      Array.isArray(l?.checkedShellIDs)
+        ? l.checkedShellIDs.filter((x) => typeof x === "string" && x).slice(-MAX_CHECKED_SHELL_IDS)
+        : [],
+    );
     const compactionCount = Number.isFinite(l?.compactionCount) ? l.compactionCount : 0;
     const seenCompactionIds = new Set(
       Array.isArray(l?.seenCompactionIds) ? l.seenCompactionIds.filter((x) => typeof x === "string" && x) : [],
@@ -1662,6 +1671,7 @@ export function createStuckTracker({
       fixCycles: new Map(),
       breakerTripsByTarget: new Map(),
       gatedTargets,
+      checkedShellIDs,
       gateCount: gatedTargets.size,
       consecutiveCheckFailures: 0,
       failedCheckTargets: new Set(),
@@ -2133,10 +2143,26 @@ export function createStuckTracker({
       }
       let reachedNew = false;
       let sawZeroResult = false;
+      const unverifiedWatchers = [];
       if (Array.isArray(args.steps)) {
         const prevCount = s.steps.length;
         const prevActive = s.steps.find((st) => st.status === "in_progress")?.title ?? null;
         const nextSteps = normalizeStepsList(args.steps, s.steps);
+        const watched =
+          typeof hasActiveAutomation === "function" &&
+          nextSteps.some((st) => st.status === "done" && WATCHER_MILESTONE_RE.test(st.title))
+            ? hasActiveAutomation(sessionID)
+            : null;
+        if (watched === false) {
+          for (let i = 0; i < nextSteps.length; i += 1) {
+            const st = nextSteps[i];
+            if (st.status === "done" && WATCHER_MILESTONE_RE.test(st.title)) {
+              nextSteps[i] = { ...st, status: "in_progress" };
+              unverifiedWatchers.push(st.title);
+              onEvent?.("watcher_milestone_unverified", { sessionID, milestone: st.title });
+            }
+          }
+        }
         const nextActive = nextSteps.find((st) => st.status === "in_progress")?.title ?? null;
         s.steps = nextSteps;
         s.plan.milestones = nextSteps.map((st) => st.title);
@@ -2168,7 +2194,10 @@ export function createStuckTracker({
         s.hasActivity = true;
         notifyStateChange(sessionID, s);
       }
-      const summary = formatProgressSummary(sessionID, s);
+      let summary = formatProgressSummary(sessionID, s);
+      for (const title of unverifiedWatchers) {
+        summary += `\n[helm] Cannot mark "${title}" done: no active automation exists for this session. Create an active automation (10-15m cadence) first.`;
+      }
       return sawZeroResult
         ? `${summary}\n[helm] Note: zero-result/failed step notes do not reset stall or circuit-breaker counters — use status: "failed" or progress({ action: "disproven", hypothesis, evidence }).`
         : summary;
@@ -2213,6 +2242,15 @@ export function createStuckTracker({
       const milestone = maskPrivateTags(String(args.milestone ?? "").trim());
       const evidence = maskPrivateTags(String(args.evidence ?? "").trim());
       if (!milestone) return formatProgressSummary(sessionID, s);
+      if (
+        WATCHER_MILESTONE_RE.test(milestone) &&
+        typeof hasActiveAutomation === "function" &&
+        hasActiveAutomation(sessionID) === false
+      ) {
+        onEvent?.("watcher_milestone_unverified", { sessionID, milestone });
+        const summary = formatProgressSummary(sessionID, s);
+        return `${summary}\n[helm] Cannot mark "${milestone}" done: no active automation exists for this session. Create an active automation (10-15m cadence) first.`;
+      }
       const norm = milestone.toLowerCase();
       const idx = s.steps.findIndex((st) => st.title.trim().toLowerCase() === norm);
       const tsNow = nowIso();
@@ -2916,6 +2954,25 @@ export function createStuckTracker({
     return { deny: false };
   }
 
+  function isShellChecked(sessionID, shellID) {
+    if (!sessionID || !shellID) return false;
+    const inMem = sessions.get(sessionID);
+    if (inMem) return inMem.checkedShellIDs.has(shellID);
+    const persisted = loadPersistedLedger(sessionID);
+    return Array.isArray(persisted?.checkedShellIDs) && persisted.checkedShellIDs.includes(shellID);
+  }
+
+  function markShellChecked(sessionID, shellID) {
+    if (!sessionID || !shellID) return;
+    const s = getSession(sessionID);
+    s.checkedShellIDs.delete(shellID);
+    s.checkedShellIDs.add(shellID);
+    while (s.checkedShellIDs.size > MAX_CHECKED_SHELL_IDS) {
+      s.checkedShellIDs.delete(s.checkedShellIDs.values().next().value);
+    }
+    persistLedger(sessionID, s);
+  }
+
   return {
     resetSession,
     onUserPrompt,
@@ -2930,6 +2987,8 @@ export function createStuckTracker({
     evaluateGatedEdit,
     recordCompaction,
     recordToolAfter,
+    isShellChecked,
+    markShellChecked,
   };
 }
 
@@ -3206,6 +3265,58 @@ export function createSessionModeTracker({ planDir = DEFAULT_PLAN_DIR, maxSessio
 }
 
 const DEFAULT_SHELL_CHECKIN_MS = 300_000;
+const DEFAULT_SHELL_REPEAT_MS = 15 * 60_000;
+
+/**
+ * Create a read-only checker returning whether a session has an active OpenCode automation.
+ * Fails open (returns null) if sqlite3 is missing, DB is unreadable/locked, or sessionID is invalid.
+ */
+export function createAutomationChecker({
+  dbPath = path.join(os.homedir(), ".local", "share", "opencode", "opencode.db"),
+} = {}) {
+  return function hasActiveAutomation(sessionID) {
+    if (typeof sessionID !== "string" || !/^[A-Za-z0-9_-]+$/.test(sessionID)) return null;
+    if (!dbPath || !fs.existsSync(dbPath)) return null;
+    try {
+      const out = execFileSync(
+        "sqlite3",
+        [
+          "-readonly",
+          dbPath,
+          `SELECT count(*) FROM automation WHERE session_id = '${sessionID}' AND status = 'active';`,
+        ],
+        { encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"] },
+      ).trim();
+      const count = Number.parseInt(out, 10);
+      if (!Number.isFinite(count)) return null;
+      return count > 0;
+    } catch {
+      return null;
+    }
+  };
+}
+
+/**
+ * Resolve recurring fallback check-in interval in ms for unwatched shells (`0` disables; defaults to 15 min).
+ */
+export function resolveShellRepeatMs(options = {}, env = process.env) {
+  const secOpt = options?.shellRepeatSeconds;
+  if (secOpt !== undefined && secOpt !== null && secOpt !== "") {
+    const n = Number(secOpt);
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 1000);
+  }
+  const minOpt = options?.shellRepeatMinutes;
+  if (minOpt !== undefined && minOpt !== null && minOpt !== "") {
+    const n = Number(minOpt);
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 60_000);
+  }
+  const envSec = env?.OPENCODE_HELM_SHELL_REPEAT_SEC;
+  if (typeof envSec === "string" && envSec.trim() !== "") {
+    const n = Number(envSec);
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 1000);
+  }
+  return DEFAULT_SHELL_REPEAT_MS;
+}
 
 /**
  * Resolve background-shell check-in interval in ms (`0` disables; defaults to 5 min).
@@ -3245,6 +3356,10 @@ function extractScriptTokens(command) {
 
 export function createShellWatchdog({
   checkinMs = DEFAULT_SHELL_CHECKIN_MS,
+  repeatUnwatchedMs = DEFAULT_SHELL_REPEAT_MS,
+  hasActiveAutomation = null,
+  isShellChecked = null,
+  markShellChecked = null,
   onCheckin = null,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
@@ -3416,31 +3531,52 @@ export function createShellWatchdog({
       cancelSession(sessionID);
       return;
     }
-    const ownedShells = liveOwned.filter((b) => !checkedShellIDs.has(b.shellID));
-    if (ownedShells.length === 0) {
+    const watched =
+      typeof hasActiveAutomation === "function" ? hasActiveAutomation(sessionID) : null;
+    if (watched === true) {
       cancelSession(sessionID);
       return;
     }
-    const target = ownedShells[0];
+    const ownedShells = liveOwned.filter(
+      (b) => !(checkedShellIDs.has(b.shellID) || isShellChecked?.(sessionID, b.shellID)),
+    );
+    const isRepeat = ownedShells.length === 0;
+    let target = null;
+    let delayMs = checkinMs;
+    if (!isRepeat) {
+      target = ownedShells[0];
+    } else if (watched === false && repeatUnwatchedMs > 0 && liveOwned.length > 0) {
+      target = liveOwned[0];
+      delayMs = repeatUnwatchedMs;
+    } else {
+      cancelSession(sessionID);
+      return;
+    }
     if (existing && existing.shellID === target.shellID && liveIds.has(existing.shellID)) return;
 
     cancelSession(sessionID);
     const timer = setTimer(() => {
       pendingBySession.delete(sessionID);
       rememberBounded(checkedShellIDs, target.shellID);
-      const elapsedSec = Math.max(1, Math.round(checkinMs / 1000));
+      markShellChecked?.(sessionID, target.shellID);
+      const elapsedSec = Math.max(1, Math.round(delayMs / 1000));
       const outPath = shellOutPaths.get(target.shellID) ?? null;
       const shortCmd = String(target.command ?? "").trim().replace(/\s+/g, " ").slice(0, 120);
       const durLabel = elapsedSec >= 60 && elapsedSec % 60 === 0 ? `${elapsedSec / 60}m` : `${elapsedSec}s`;
       const outHint = outPath ? ` (${outPath})` : "";
+      const missingAutoHint =
+        watched === false
+          ? " No active automation is monitoring this session — if this is an intentional long run, create a 15-minute automation so stalls are caught."
+          : "";
       const text =
         `[helm] Background shell ${target.shellID} has been running for ${durLabel} without exiting` +
         (shortCmd ? ` (${shortCmd})` : "") +
-        `. Check the tail of its output${outHint} once right now: if it is hung, looping, or misconfigured (e.g. missing explicit limits/timeout), kill it and fix the command; if it is an intentional long run making steady progress, briefly report progress and keep waiting.`;
+        `. Check the tail of its output${outHint} once right now: if it is hung, looping, or misconfigured (e.g. missing explicit limits/timeout), kill it and fix the command; if it is an intentional long run making steady progress, briefly report progress and keep waiting.` +
+        missingAutoHint;
       Promise.resolve(
         onCheckin?.({ sessionID, shellID: target.shellID, command: shortCmd, outPath, elapsedSec, text }),
       ).catch(() => {});
-    }, checkinMs);
+    }, delayMs);
     if (timer && typeof timer.unref === "function") timer.unref();
     pendingBySession.set(sessionID, { shellID: target.shellID, command: target.command, timer });
   }
