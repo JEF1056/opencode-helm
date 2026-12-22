@@ -1097,13 +1097,30 @@ export function isPlainFileInspectShell(command) {
  * Create a per-session sliding-window stuck, circuit-breaker, compaction, and quality-tip tracker.
  */
 const CHECK_FAILURE_RE =
-  /(?:\b(?:FAIL|FAILED|FAILURE|AssertionError|Traceback|TimeoutError|timed out|Segmentation fault|fatal error|command not found|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*)\b|\brc\s*[:=]\s*[1-9]\d*\b)/i;
+  /(?:\b(?:FAIL|FAILED|FAILURE|AssertionError|Traceback|TimeoutError|timed out|Segmentation fault|fatal error|command not found|could not compile|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*)\b|\berror\[E\d+\]|\berror TS\d+\b|\brc\s*[:=]\s*[1-9]\d*\b)/i;
 const ZERO_RESULT_MILESTONE_RE =
   /\b(?:gear\s*=\s*0|zero\s+(?:gear|ticks|accepts|drops|results|r0x8[3457])|no\s+(?:gear|r0x8[457]|drops|ticks|accepts)|0\s+gear|fail(?:ed)?|unwinnable|exhausted|silent|blocked|trash-only|not\s+found)\b/i;
 const CHECK_PASS_CMD_RE =
-  /\b(test\.sh|build\.sh|pytest|vitest|jest|mocha|cargo\s+(?:test|build|check)|go\s+test|npm\s+(?:test|run\s+(?:test|build))|swift\s+(?:test|build)|node\s+--test)\b/i;
+  /\b(test\.sh|build\.sh|pytest|vitest|jest|mocha|cargo\s+(?:test|build|check)|go\s+test|npm\s+(?:test|run\s+(?:test|build))|bun\s+(?:run\s+)?(?:check|test|build|typecheck)|swift\s+(?:test|build)|node\s+--test)\b/i;
 const BUILD_OR_TEST_CMD_RE =
-  /\b(test\.sh|build\.sh|pytest|cargo|npm\s+(?:test|run\s+build)|swift\s+(?:test|build)|go\s+test|node\s+--test|jest|vitest)\b|(?<![\w./-])(?:test|build)(?![\w.-])/i;
+  /\b(test\.sh|build\.sh|pytest|cargo|npm\s+(?:test|run\s+build)|bun\s+(?:run\s+)?(?:check|test|build|typecheck)|swift\s+(?:test|build)|go\s+test|node\s+--test|jest|vitest)\b|(?<![\w./-])(?:test|build)(?![\w.-])/i;
+const SHELL_INPLACE_EDIT_RE =
+  /\bperl\s+-[a-zA-Z]*i|\bsed\s+-i(?:\s|$|['"])|\bpython3?\b[\s\S]*\bopen\s*\([^)]*["'][wa]/;
+
+function isShellInPlaceWorkspaceEdit(command) {
+  if (typeof command !== "string" || !SHELL_INPLACE_EDIT_RE.test(command)) return false;
+  const hasPerlOrSed = /\bperl\s+-[a-zA-Z]*i|\bsed\s+-i(?:\s|$|['"])/.test(command);
+  if (hasPerlOrSed) {
+    const nonTmp = command.replace(/\/tmp\/[^\s'"`),;]+/g, "");
+    if (command.includes("/tmp/") && !/\.(?:[cm]?[jt]sx?|py|rs|go|swift|sh|json|toml|yaml|yml|md)\b/.test(nonTmp)) {
+      return false;
+    }
+    return true;
+  }
+  const openMatches = [...command.matchAll(/\bopen\s*\(\s*([^,)]+)[^)]*["'][wa]/g)];
+  if (openMatches.length === 0) return false;
+  return openMatches.some((m) => !/^['"]?\/tmp\//.test(m[1].trim()));
+}
 const NON_EXEC_CHECK_RE =
   /\b(?:py_compile|ruff|flake8|eslint)\b|\bast\.parse\s*\(|\bnode\s+--check\b|\b(?:bash|sh|zsh)\s+-n\b|(?:^|\s)(?:--help|-h)(?:\s|$)/i;
 const NON_CHECK_SHELL_VERBS = new Set([
@@ -2669,9 +2686,16 @@ export function createStuckTracker({
       if (isCheckRun && isCheckFailure) {
         s.consecutiveCheckFailures += 1;
         if (s.awaitingCheckTarget) s.failedCheckTargets.add(s.awaitingCheckTarget);
-      } else if (isCheckRun && isCheckPass) {
+      } else if (isCheckRun && !isBgLaunch && isCheckPass && !isCheckFailure) {
         s.consecutiveCheckFailures = 0;
         s.failedCheckTargets.clear();
+        if (s.gatedTargets.size > 0 || s.breakerTripsByTarget.size > 0 || s.fixCycles.size > 0) {
+          s.gatedTargets.clear();
+          s.breakerTripsByTarget.clear();
+          s.fixCycles.clear();
+          delete s.lastNudgeByType.circuit_breaker;
+          stateMutated = true;
+        }
       }
 
       if (s.awaitingCheckTarget && isCheckFailure) {
@@ -2918,6 +2942,21 @@ export function createStuckTracker({
     if (!sessionID) return { deny: false };
     const s = sessions.get(sessionID);
     if (!s) return { deny: false };
+    if (tool === "shell") {
+      if (
+        normalizedGateMode !== "advisory" &&
+        s.gatedTargets.has("__session__") &&
+        isShellInPlaceWorkspaceEdit(input?.command)
+      ) {
+        return {
+          deny: true,
+          message:
+            "[helm] Session edits are temporarily gated after 4+ consecutive failed checks (including in-place shell edits). " +
+            "Invoke `critic`, `analyst`, or `antigravity`, log `progress` (`disproven` or `reached`), or pass a verification check to unlock.",
+        };
+      }
+      return { deny: false };
+    }
     if (!LOCKED_WRITE_TOOLS.has(tool)) return { deny: false };
     if (
       resolvedStopAttempts !== null &&

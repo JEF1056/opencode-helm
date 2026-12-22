@@ -115,8 +115,16 @@ test("formatPill shows narrative steps, live focus, zero-try activity, and warni
   assert.equal(stuck?.tone, "danger")
 
   const gated = formatPill(makeState({ gatedTargets: ["/repo/src/farm.py"], attemptsSinceProgress: 5 }), true)
-  assert.equal(gated?.label, "Paused · farm.py")
+  assert.equal(gated?.label, "Edits gated · farm.py")
   assert.equal(gated?.tone, "danger")
+
+  const gatedSession = formatPill(makeState({ gatedTargets: ["__session__"], attemptsSinceProgress: 4 }), true)
+  assert.equal(gatedSession?.label, "Edits gated")
+  assert.equal(gatedSession?.tone, "danger")
+
+  const gatedTmp = formatPill(makeState({ gatedTargets: ["__tmp_helper__"], attemptsSinceProgress: 3 }), true)
+  assert.equal(gatedTmp?.label, "Edits gated · tmp")
+  assert.equal(gatedTmp?.tone, "danger")
 })
 
 test("getDisplaySteps uses native steps or synthesizes checklist from legacy plan/reached", () => {
@@ -234,8 +242,29 @@ test("parseEvidenceLink, formatRelativeTime, and shouldNotifyTransition", () => 
   assert.equal(shouldNotifyTransition(crossed, makeState({ attemptsSinceProgress: 17 })), undefined)
 
   const gated = makeState({ gatedTargets: ["farm.py"] })
-  assert.equal(shouldNotifyTransition(base, gated)?.kind, "gate")
+  const gatedAlert = shouldNotifyTransition(base, gated)
+  assert.equal(gatedAlert?.kind, "gate")
+  assert.equal(gatedAlert?.title, "Edits gated on farm.py")
   assert.equal(shouldNotifyTransition(gated, makeState({ gatedTargets: ["farm.py"] })), undefined)
+
+  const sessionAlert = shouldNotifyTransition(base, makeState({ gatedTargets: ["__session__"] }))
+  assert.equal(sessionAlert?.kind, "gate")
+  assert.equal(sessionAlert?.title, "Edits gated (session)")
+  assert.match(sessionAlert?.description ?? "", /reads and checks keep running/i)
+
+  const sessionSummary = summarizeStatus(makeState({ gatedTargets: ["__session__"], attemptsSinceProgress: 4 }))
+  assert.equal(sessionSummary.badge, "Edits gated")
+  assert.equal(sessionSummary.headline, "Edits gated after repeated check failures")
+  assert.match(sessionSummary.explanation, /reads and checks keep running/i)
+
+  const gateTimeline = formatEvolutionTimeline([
+    { ts: "2026-12-16T12:00:00.000Z", kind: "gate", summary: "Gated edits after 4 consecutive check failures" },
+    { ts: "2026-12-16T12:01:00.000Z", kind: "gate", summary: "Gated tmp probe scripts after 3 zero-progress attempts" },
+    { ts: "2026-12-16T12:02:00.000Z", kind: "gate", summary: "Gated /repo/src/worker.rs (3 trips)" },
+  ])
+  assert.equal(gateTimeline[0]?.title, "Edits gated on worker.rs")
+  assert.equal(gateTimeline[1]?.title, "Edits gated (tmp scripts)")
+  assert.equal(gateTimeline[2]?.title, "Edits gated (session)")
 })
 
 test("isChecklistStale, getLiveFocus, formatPill fallback, and refresh-checklist action", () => {

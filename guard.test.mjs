@@ -3260,3 +3260,81 @@ test("Fix 1: watcher milestones verify active automation and shell watchdog pers
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("ses_d63840 fixes: CHECK_FAILURE_RE, bun check unlock, and shell in-place edit bypass", () => {
+  const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
+  const sid = "ses-gate-fixes";
+
+  // 1. Trigger __session__ gate with 4 consecutive failed checks (including piped Rust error[E0425], TS2339, could not compile)
+  const failCases = [
+    ["/repo/src/a.rs", "error[E0425]: cannot find value `extra` in this scope"],
+    ["/repo/src/b.rs", "error TS2339: Property 'foo' does not exist on type 'Bar'"],
+    ["/repo/src/c.rs", "error: could not compile `opencode-kit`"],
+    ["/repo/src/d.rs", "FAILED test_foo"],
+  ];
+  for (const [filePath, out] of failCases) {
+    tracker.recordToolAfter({
+      sessionID: sid,
+      tool: "edit",
+      input: { filePath },
+      status: "completed",
+      text: "ok",
+    });
+    tracker.recordToolAfter({
+      sessionID: sid,
+      tool: "shell",
+      input: { command: "cargo check -p opencode-kit 2>&1 | grep -A4 E0425 | head -20" },
+      status: "completed",
+      text: out,
+    });
+  }
+  let state = tracker.getSessionState(sid);
+  assert.equal(state.gatedTargets.includes("__session__"), true);
+  assert.equal(state.lastCheck?.passed, false);
+
+  // 2. Shell in-place edit bypasses are blocked while __session__ is gated, while reads/checks/tmp writes stay allowed
+  assert.equal(
+    tracker.evaluateGatedEdit(sid, "shell", { command: "perl -pi -e 's/a/b/' packages/tui/src/local.tsx" }).deny,
+    true,
+  );
+  assert.equal(
+    tracker.evaluateGatedEdit(sid, "shell", { command: "sed -i '' 's/a/b/' src/worker.rs" }).deny,
+    true,
+  );
+  assert.equal(
+    tracker.evaluateGatedEdit(sid, "shell", { command: "python3 -c \"open('src/app.py','w').write('x')\"" }).deny,
+    true,
+  );
+  assert.equal(
+    tracker.evaluateGatedEdit(sid, "shell", { command: "python3 -c \"open('/tmp/scratch.txt','w').write('x')\"" }).deny,
+    false,
+  );
+  assert.equal(
+    tracker.evaluateGatedEdit(sid, "shell", { command: "sed -n '1,20p' src/worker.rs" }).deny,
+    false,
+  );
+  assert.equal(
+    tracker.evaluateGatedEdit(sid, "shell", { command: "cargo check -p opencode-kit" }).deny,
+    false,
+  );
+  assert.equal(
+    tracker.evaluateGatedEdit(sid, "shell", { command: "git diff --stat" }).deny,
+    false,
+  );
+
+  // 3. A passing bun run check clears __session__ gate even when plan.check is null
+  tracker.recordToolAfter({
+    sessionID: sid,
+    tool: "shell",
+    input: { command: "bun run check" },
+    status: "completed",
+    text: "✓ No type errors in 2,177 files",
+  });
+  state = tracker.getSessionState(sid);
+  assert.equal(state.lastCheck?.passed, true);
+  assert.equal(state.gatedTargets.length, 0);
+  assert.equal(
+    tracker.evaluateGatedEdit(sid, "shell", { command: "perl -pi -e 's/a/b/' packages/tui/src/local.tsx" }).deny,
+    false,
+  );
+});

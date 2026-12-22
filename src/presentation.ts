@@ -16,6 +16,14 @@ function fileBasename(target: string): string {
   return parts.length > 0 ? parts[parts.length - 1] : target
 }
 
+function formatGateTarget(target: string): { short: string; phrase: string } {
+  const clean = target.trim()
+  if (clean === "__session__") return { short: "", phrase: "session edits" }
+  if (clean === "__tmp_helper__") return { short: "tmp", phrase: "tmp scripts" }
+  const base = fileBasename(clean)
+  return { short: base, phrase: base }
+}
+
 function plural(count: number, singular: string, pluralForm: string): string {
   return count === 1 ? singular : pluralForm
 }
@@ -203,7 +211,7 @@ export function deriveActivityFocus(state: SessionGuardState): string {
     case "compaction":
       return "Resuming after compaction"
     case "gate":
-      return "Paused repeated edits"
+      return "Edits gated (reads & checks still active)"
     case "disproven":
       return "Ruled out a hypothesis"
     default:
@@ -222,7 +230,8 @@ export function getLiveFocus(state: SessionGuardState): string {
 
 export function getPillLabel(state: SessionGuardState): string {
   if (state.gatedTargets.length > 0) {
-    return `Paused · ${fileBasename(state.gatedTargets[0])}`
+    const { short } = formatGateTarget(state.gatedTargets[0])
+    return short ? `Edits gated · ${short}` : "Edits gated"
   }
 
   const steps = getDisplaySteps(state)
@@ -342,12 +351,16 @@ export function summarizeStatus(state: SessionGuardState): StatusSummary {
         : `${tries} ${plural(tries, "try", "tries")} since last progress (alert at ${alert})`
 
   if (state.gatedTargets.length > 0) {
-    const file = fileBasename(state.gatedTargets[0])
+    const raw = state.gatedTargets[0]
+    const { phrase } = formatGateTarget(raw)
+    const isSession = raw.trim() === "__session__"
     return {
       tone,
-      badge: "Edits paused",
-      headline: `Paused repeated edits to ${file}`,
-      explanation: `After multiple failed edit-and-run tries in a row on ${file}, edits are paused so the agent diagnoses why instead of patching blindly. Unlocks as soon as it runs Critic, Analyst, or records a finding.`,
+      badge: "Edits gated",
+      headline: isSession
+        ? "Edits gated after repeated check failures"
+        : `Edits gated on ${phrase}`,
+      explanation: `Only edit/write tools are gated${isSession ? "" : ` for ${phrase}`}; reads and checks keep running. Unlocks on a passing check, Critic, Analyst, or a recorded disproven finding.`,
       nextMilestone,
       paceRatio,
       paceLabel,
@@ -673,13 +686,23 @@ function humanizeEvolutionEvent(ev: EvolutionEvent, nowMs: number): Omit<Timelin
         relativeTime,
       }
     case "gate": {
-      const match = summary.match(/^Gated\s+([^\s(]+)/i)
-      const file = match?.[1] ? fileBasename(match[1]) : undefined
+      let title = "Edits gated (session)"
+      if (/^Gated\s+tmp\b/i.test(summary) || summary.includes("__tmp_helper__")) {
+        title = "Edits gated (tmp scripts)"
+      } else if (/^Gated\s+edits\b/i.test(summary) || summary.includes("__session__")) {
+        title = "Edits gated (session)"
+      } else {
+        const match = summary.match(/^Gated\s+([^\s(]+)/i)
+        if (match?.[1]) {
+          const { phrase } = formatGateTarget(match[1])
+          title = phrase === "session edits" ? "Edits gated (session)" : `Edits gated on ${phrase}`
+        }
+      }
       return {
         kind: ev.kind,
         tone: "danger",
-        title: file ? `Paused edits on ${file}` : "Paused edits on repeated failures",
-        subtitle: "Consecutive failed edit-run tries; unlocks on next diagnosis",
+        title,
+        subtitle: "Only edit/write gated; unlocks on passing check or diagnosis",
         ts: ev.ts,
         relativeTime,
       }
@@ -775,10 +798,13 @@ export function shouldNotifyTransition(
 
   const wasGated = (prev?.gatedTargets.length ?? 0) > 0
   if (next.gatedTargets.length > 0 && !wasGated) {
+    const raw = next.gatedTargets[0]
+    const { phrase } = formatGateTarget(raw)
+    const isSession = raw.trim() === "__session__"
     return {
       kind: "gate",
-      title: `Paused edits on ${fileBasename(next.gatedTargets[0])}`,
-      description: "Too many failed edit-run tries in a row. Open Progress to see what failed or steer the next step.",
+      title: isSession ? "Edits gated (session)" : `Edits gated on ${phrase}`,
+      description: "Only edit/write tools are gated; reads and checks keep running. Unlocks on a passing check or diagnosis.",
     }
   }
 

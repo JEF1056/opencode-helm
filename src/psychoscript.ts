@@ -768,7 +768,13 @@ module.exports = plugin.defineWindow((ctx: any) => {
         )
       }
       if (stale) {
-        headMetaNodes.push(hGap(7), ui.text("Stale", { ...MICRO, color: "status-warning", noWrap: true }))
+        const refMs = state.progressUpdatedAt ? Date.parse(state.progressUpdatedAt) : Number.NaN
+        const timeStale = Number.isFinite(refMs) && now - refMs >= 5 * 60 * 1000
+        const staleLabel =
+          !timeStale && (state.toolsSinceProgress ?? 0) >= 10
+            ? `${state.toolsSinceProgress} tools since update`
+            : "Stale"
+        headMetaNodes.push(hGap(7), ui.text(staleLabel, { ...MICRO, color: "status-warning", noWrap: true }))
       }
 
       const stepsRows: any[] = []
