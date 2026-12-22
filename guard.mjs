@@ -830,6 +830,7 @@ export function evaluateShellPermission(command, options = {}) {
 
   // Group into pipelines (segments joined by `|`)
   const pipelines = [];
+  let wrappedAsk = null;
   let currentPipeline = [];
   for (const seg of segments) {
     const info = { ...seg, ...extractVerb(seg.text) };
@@ -841,16 +842,15 @@ export function evaluateShellPermission(command, options = {}) {
   }
   if (currentPipeline.length) pipelines.push(currentPipeline);
 
-  let wrappedAsk = null;
   if (
     !LONG_BUILD_RE.test(stripped) &&
     (timeoutSec > 300 || (loopMult >= 2 && effectiveTimeoutSec > 360))
   ) {
-    wrappedAsk = {
-      effect: "ask",
-      deny: false,
-      ask: true,
-      message: `[helm] Long shell timeout (${effectiveTimeoutSec}s > 300s) requires explicit user approval. Bound script iterations (e.g. MAX_ROOMS / RUNS=1, timeout <= 180s) or confirm if this is an intentional long run.`,
+    return {
+      effect: "deny",
+      deny: true,
+      ask: false,
+      message: `[helm] Long shell timeout (${effectiveTimeoutSec}s > 300s) is denied on non-build commands. Bound script iterations (e.g. MAX_ROOMS / RUNS=1, timeout <= 180s) instead of long sweeps.`,
     };
   }
   for (const pipe of pipelines) {
@@ -1034,6 +1034,35 @@ export function getSubagentKind(tool, input) {
   return null;
 }
 
+export function evaluateSubagentRouting(tool, input) {
+  if (tool !== "subagent" && tool !== "task") return { deny: false };
+  if (!input || typeof input !== "object") return { deny: false };
+  const agent = String(input.agent ?? input.subagent_type ?? "").trim().toLowerCase();
+  if (agent !== "general") return { deny: false };
+  const desc = String(input.description ?? "");
+  const prompt = String(input.prompt ?? "");
+  if (
+    /\bantigravity\b/i.test(desc) ||
+    /\b(?:consult|ask|use)\s+antigravity\b|\bexternal\s+second\s+opinion\b/i.test(prompt)
+  ) {
+    return {
+      deny: true,
+      reason: "antigravity_misroute",
+      message:
+        '[helm] Do not spawn `subagent(agent: "general")` to consult Antigravity — call the `antigravity` tool directly with `{ prompt, effort }`.',
+    };
+  }
+  if (/\bread[- ]only\b/i.test(prompt) && /\bdo\s+not\s+(?:write|edit|modify)\b/i.test(prompt)) {
+    return {
+      deny: true,
+      reason: "readonly_general_misroute",
+      message:
+        '[helm] Do not spawn mutating `subagent(agent: "general")` for a read-only task — use `analyst` (deep read-only), `explore` (fast scout), or `critic` (adversarial verification).',
+    };
+  }
+  return { deny: false };
+}
+
 export function isPlainFileInspectShell(command) {
   if (typeof command !== "string" || !command.trim()) return false;
   if (/\$\(|`/.test(command)) return false;
@@ -1069,10 +1098,12 @@ export function isPlainFileInspectShell(command) {
  */
 const CHECK_FAILURE_RE =
   /(?:\b(?:FAIL|FAILED|FAILURE|AssertionError|Traceback|TimeoutError|timed out|Segmentation fault|fatal error|command not found|exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]\s*[1-9]\d*|errors?:\s*[1-9]\d*)\b|\brc\s*[:=]\s*[1-9]\d*\b)/i;
+const ZERO_RESULT_MILESTONE_RE =
+  /\b(?:gear\s*=\s*0|zero\s+(?:gear|ticks|accepts|drops|results|r0x8[3457])|no\s+(?:gear|r0x8[457]|drops|ticks|accepts)|0\s+gear|fail(?:ed)?|unwinnable|exhausted|silent|blocked|trash-only|not\s+found)\b/i;
 const CHECK_PASS_CMD_RE =
   /\b(test\.sh|build\.sh|pytest|vitest|jest|mocha|cargo\s+(?:test|build|check)|go\s+test|npm\s+(?:test|run\s+(?:test|build))|swift\s+(?:test|build)|node\s+--test)\b/i;
 const BUILD_OR_TEST_CMD_RE =
-  /\b(test\.sh|build\.sh|test|build|pytest|cargo|npm\s+(?:test|run\s+build)|swift\s+(?:test|build)|go\s+test|node\s+--test|jest|vitest)\b/i;
+  /\b(test\.sh|build\.sh|pytest|cargo|npm\s+(?:test|run\s+build)|swift\s+(?:test|build)|go\s+test|node\s+--test|jest|vitest)\b|(?<![\w./-])(?:test|build)(?![\w.-])/i;
 const NON_EXEC_CHECK_RE =
   /\b(?:py_compile|ruff|flake8|eslint)\b|\bast\.parse\s*\(|\bnode\s+--check\b|\b(?:bash|sh|zsh)\s+-n\b|(?:^|\s)(?:--help|-h)(?:\s|$)/i;
 const NON_CHECK_SHELL_VERBS = new Set([
@@ -1081,6 +1112,8 @@ const NON_CHECK_SHELL_VERBS = new Set([
   "lsof", "pwd", "env", "id", "uname", "awk", "sort", "uniq", "tr", "cut",
   "mdfind", "kill", "pkill", "sleep", "rm", "mv", "cp", "mkdir", "chmod",
   "touch", "true", "false", "test", "[",
+  "cd", "pushd", "popd", "export", "unset", "set", "local", "declare", "typeset",
+  "source", ".", "for", "done", "then", "else", "fi",
 ]);
 const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   "status", "diff", "log", "show", "branch", "rev-parse", "ls-files", "describe", "tag",
@@ -1100,20 +1133,30 @@ function extractGitSubcommand(tokens) {
   return "";
 }
 
-export function isNonCheckShell(command) {
-  if (typeof command !== "string" || !command.trim()) return true;
-  if (isPlainFileInspectShell(command) || NON_EXEC_CHECK_RE.test(command)) return true;
+function getRunnableCheckSegments(command) {
+  if (typeof command !== "string" || !command.trim()) return [];
+  if (isPlainFileInspectShell(command)) return [];
   const segments = splitShellSegments(stripHeredocs(command));
-  if (segments.length === 0) return true;
+  const runnable = [];
   for (const seg of segments) {
     if (!seg.text) continue;
-    const { verb, tokens } = extractVerb(seg.text);
+    const segText = seg.text.trim().replace(/^(?:do|then|else)\s+/, "");
+    if (!segText) continue;
+    if (NON_EXEC_CHECK_RE.test(segText)) continue;
+    const { verb } = extractVerb(segText);
     if (!verb) continue;
-    if (NON_CHECK_SHELL_VERBS.has(verb)) continue;
-    if (verb === "git" && READ_ONLY_GIT_SUBCOMMANDS.has(extractGitSubcommand(tokens))) continue;
-    return false;
+    if (NON_CHECK_SHELL_VERBS.has(verb) || verb === "git") continue;
+    runnable.push({ ...seg, text: segText, verb });
   }
-  return true;
+  return runnable;
+}
+
+function matchesRunnableCommand(command, re) {
+  return getRunnableCheckSegments(command).some((seg) => re.test(seg.text));
+}
+
+export function isNonCheckShell(command) {
+  return getRunnableCheckSegments(command).length === 0;
 }
 const NON_RUNNER_VERBS = new Set(["git", "ls", "stat", "wc", "diff", "file", "chmod", "cp", "mv", "rm", "touch", "mkdir", "which"]);
 const INLINE_SECRET_RE = /\b([A-Z0-9_]*(?:PASS(?:WORD)?|SECRET|TOKEN|API_?KEY|AUTH))\s*=\s*(?:"[^"]*"|'[^']*'|\S+)/gi;
@@ -1157,13 +1200,14 @@ function matchesDeclaredCheck(cmd, declaredCheck) {
 
 function runsEditedTarget(cmd, target) {
   if (typeof cmd !== "string" || typeof target !== "string" || !target) return false;
-  if (NON_EXEC_CHECK_RE.test(cmd)) return false;
   const base = path.basename(target);
   if (!base || base === "__file__" || base === "__tmp_helper__" || base === "__system__") return false;
-  const { verb } = extractVerb(cmd);
-  if (verb && NON_RUNNER_VERBS.has(verb)) return false;
   const targetRe = new RegExp(`(?:^|[\\s/"'=])${escapeRegExp(base)}(?:$|[\\s"'():])`);
-  return cmd.includes(target) || targetRe.test(cmd);
+  for (const seg of getRunnableCheckSegments(cmd)) {
+    if (NON_RUNNER_VERBS.has(seg.verb)) continue;
+    if (seg.text.includes(target) || targetRe.test(seg.text)) return true;
+  }
+  return false;
 }
 
 export function captureGitSnapshot(workDir = process.cwd()) {
@@ -1879,10 +1923,14 @@ export function createStuckTracker({
     return [first, ...tail];
   }
 
-  function registerActiveCriticChild(sessionID, childID) {
+  function registerActiveCriticChild(sessionID, childID, kind = "critic") {
     if (!sessionID || !childID) return;
     const s = getSession(sessionID);
-    s.activeCriticChildren.set(String(childID), { startedAt: nowFn(), nudged: false });
+    s.activeCriticChildren.set(String(childID), {
+      startedAt: nowFn(),
+      nudged: false,
+      kind: kind === "general" ? "general" : "critic",
+    });
   }
 
   function clearActiveCriticChild(sessionID, childID = null) {
@@ -2015,10 +2063,12 @@ export function createStuckTracker({
     return lines.join("\n");
   }
 
-  function applyMilestoneReached(s, sessionID, milestone, evidence, workDir) {
+  function applyMilestoneReached(s, sessionID, milestone, evidence, workDir, { resetCounters = true } = {}) {
     const norm = milestone.toLowerCase();
     const already = s.reached.some((r) => r.milestone.trim().toLowerCase() === norm);
-    if (already) return false;
+    if (already) return { added: false, resetCounters: false, isZeroResult: false };
+    const isZeroResult = ZERO_RESULT_MILESTONE_RE.test(`${milestone} ${evidence}`);
+    const shouldReset = resetCounters && !isZeroResult;
     const snap = gitSnapshotFn(workDir);
     const entry = {
       milestone,
@@ -2028,26 +2078,30 @@ export function createStuckTracker({
       diffStat: snap?.diffStat ? maskPrivateTags(snap.diffStat) : null,
     };
     s.reached.push(entry);
-    s.attemptsSinceProgress = 0;
-    s.tmpAttemptsSinceProgress = 0;
-    s.lastProgressMs = nowFn();
-    s.wallClockStallNudgedAtMs = 0;
-    s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
-    s.alertAttemptsFired = false;
-    s.stopBudgetNudged = false;
-    s.fixCycles.clear();
-    s.breakerTripsByTarget.clear();
-    s.gatedTargets.clear();
-    s.consecutiveCheckFailures = 0;
-    s.awaitingCheckTarget = null;
-    delete s.lastNudgeByType.circuit_breaker;
+    if (shouldReset) {
+      s.attemptsSinceProgress = 0;
+      s.tmpAttemptsSinceProgress = 0;
+      s.lastProgressMs = nowFn();
+      s.wallClockStallNudgedAtMs = 0;
+      s.nextCheckpointAt = checkpointAttempts > 0 ? checkpointAttempts : Infinity;
+      s.alertAttemptsFired = false;
+      s.stopBudgetNudged = false;
+      s.fixCycles.clear();
+      s.breakerTripsByTarget.clear();
+      s.gatedTargets.clear();
+      s.consecutiveCheckFailures = 0;
+      s.awaitingCheckTarget = null;
+      delete s.lastNudgeByType.circuit_breaker;
+    }
     pushEvolution(s, "milestone", `Reached: ${milestone}`, evidence || undefined);
     onEvent?.("progress_reached", {
       sessionID,
       milestone,
       snapshotSha: entry.snapshotSha,
+      resetCounters: shouldReset,
+      zeroResult: isZeroResult,
     });
-    return true;
+    return { added: true, resetCounters: shouldReset, isZeroResult };
   }
 
   function recordProgress(sessionID, args = {}, { workDir = process.cwd() } = {}) {
@@ -2078,6 +2132,7 @@ export function createStuckTracker({
         changed = true;
       }
       let reachedNew = false;
+      let sawZeroResult = false;
       if (Array.isArray(args.steps)) {
         const prevCount = s.steps.length;
         const prevActive = s.steps.find((st) => st.status === "in_progress")?.title ?? null;
@@ -2090,9 +2145,11 @@ export function createStuckTracker({
 
         for (const st of nextSteps) {
           if (st.status === "done") {
-            if (applyMilestoneReached(s, sessionID, st.title, st.note ?? "", workDir)) {
-              reachedNew = true;
-            }
+            const res = applyMilestoneReached(s, sessionID, st.title, st.note ?? "", workDir, {
+              resetCounters: s.consecutiveCheckFailures === 0,
+            });
+            if (res.added) reachedNew = true;
+            if (res.isZeroResult) sawZeroResult = true;
           }
         }
         if (!reachedNew && (nextSteps.length !== prevCount || nextActive !== prevActive)) {
@@ -2111,7 +2168,10 @@ export function createStuckTracker({
         s.hasActivity = true;
         notifyStateChange(sessionID, s);
       }
-      return formatProgressSummary(sessionID, s);
+      const summary = formatProgressSummary(sessionID, s);
+      return sawZeroResult
+        ? `${summary}\n[helm] Note: zero-result/failed step notes do not reset stall or circuit-breaker counters — use status: "failed" or progress({ action: "disproven", hypothesis, evidence }).`
+        : summary;
     }
 
     if (action === "plan") {
@@ -2186,13 +2246,18 @@ export function createStuckTracker({
           stepsSynced = true;
         }
       }
-      const added = applyMilestoneReached(s, sessionID, milestone, evidence, workDir);
-      if (added || stepsSynced) {
+      const reachedRes = applyMilestoneReached(s, sessionID, milestone, evidence, workDir, {
+        resetCounters: true,
+      });
+      if (reachedRes.added || stepsSynced) {
         s.toolsSinceProgress = 0;
         s.progressUpdatedAt = tsNow;
         notifyStateChange(sessionID, s);
       }
-      return formatProgressSummary(sessionID, s);
+      const summary = formatProgressSummary(sessionID, s);
+      return reachedRes.isZeroResult
+        ? `${summary}\n[helm] Note: zero-result/failed step notes do not reset stall or circuit-breaker counters — use status: "failed" or progress({ action: "disproven", hypothesis, evidence }).`
+        : summary;
     }
 
     if (action === "disproven") {
@@ -2341,7 +2406,7 @@ export function createStuckTracker({
       s.pendingCompactionNudge = false;
       compactionNote =
         `[helm] Session has auto-compacted ${s.compactionCount}x. ` +
-        "Re-anchor on the latest user goal and verified facts; persist critical findings via the memory tool if needed, and keep working unless genuinely blocked (only suggest a fresh session to the user when you next pause if context is drifting).";
+        "Re-anchor on the LATEST user goal (not superseded earlier goals) and raw files on disk; persist critical findings via the memory tool if needed, and consider pausing for a fresh session after 2+ compactions if context is drifting.";
     }
 
     const sig = `${tool}:${normalizeInput(tool, input)}`;
@@ -2390,9 +2455,12 @@ export function createStuckTracker({
       for (const [cid, info] of s.activeCriticChildren.entries()) {
         if (!info.nudged) {
           info.nudged = true;
-          onEvent?.("active_child_edit_tip", { sessionID, childID: cid, agent: "critic" });
+          const kind = info.kind || "critic";
+          onEvent?.("active_child_edit_tip", { sessionID, childID: cid, agent: kind });
           extraTips.push(
-            `[helm] A \`critic\` subagent (${cid}) is still running in the background — editing workspace files now will make its review stale.`,
+            kind === "general"
+              ? `[helm] A \`general\` subagent (${cid}) is still running in the background — editing workspace files concurrently risks edit collisions.`
+              : `[helm] A \`critic\` subagent (${cid}) is still running in the background — editing workspace files now will make its review stale.`,
           );
           break;
         }
@@ -2424,14 +2492,21 @@ export function createStuckTracker({
       }
     }
 
-    if (
+    const cmd = tool === "shell" ? String(input?.command ?? "") : "";
+    const isCheckRun = tool === "shell" && !isNonCheckShell(cmd);
+    const isBgLaunch =
       tool === "shell" &&
+      (input?.background === true || /\(shell ID:\s*[^)\s]+\)/.test(trimmed));
+
+    if (
+      isCheckRun &&
+      !isBgLaunch &&
       status === "completed" &&
       !isError &&
       !s.diffTipSent &&
       (s.editedFiles.size >= 3 || s.editCount >= 8) &&
       !CHECK_FAILURE_RE.test(trimmed) &&
-      BUILD_OR_TEST_CMD_RE.test(String(input?.command ?? ""))
+      matchesRunnableCommand(cmd, BUILD_OR_TEST_CMD_RE)
     ) {
       s.diffTipSent = true;
       onEvent?.("diff_tip", {
@@ -2444,27 +2519,33 @@ export function createStuckTracker({
       );
     }
 
-    const cmd = tool === "shell" ? String(input?.command ?? "") : "";
-
     const withCompaction = (msg) => {
       const parts = [msg, compactionNote, ...extraTips].filter(Boolean);
       return parts.length ? parts.join("\n\n") : null;
     };
 
-    const isCheckRun = tool === "shell" && !isNonCheckShell(cmd);
+    const isRedirectedEmpty =
+      tool === "shell" &&
+      trimmed.length === 0 &&
+      />(?:\s*\/(?:private\/)?tmp\/|\s*[^\s;&|]+\.log\b)/.test(cmd);
     const isTmpProbe = /(?:^|\s|&&|;)(?:cd\s+\/tmp\b|\/tmp\/[^\s;]+\.py\b)/.test(cmd);
     const declaredCheck = s.plan?.check ?? null;
     const isCheckFailure =
       isError ||
       (isCheckRun &&
+        !isBgLaunch &&
         CHECK_FAILURE_RE.test(trimmed) &&
-        (!isTmpProbe || Boolean(declaredCheck && matchesDeclaredCheck(cmd, declaredCheck)) || CHECK_PASS_CMD_RE.test(cmd)));
+        (!isTmpProbe ||
+          Boolean(declaredCheck && matchesDeclaredCheck(cmd, declaredCheck)) ||
+          matchesRunnableCommand(cmd, CHECK_PASS_CMD_RE)));
     const isCheckPass =
       !isCheckFailure &&
+      !isBgLaunch &&
+      !isRedirectedEmpty &&
       isCheckRun &&
       (declaredCheck
-        ? matchesDeclaredCheck(cmd, declaredCheck) || CHECK_PASS_CMD_RE.test(cmd)
-        : CHECK_PASS_CMD_RE.test(cmd) ||
+        ? matchesDeclaredCheck(cmd, declaredCheck) || matchesRunnableCommand(cmd, CHECK_PASS_CMD_RE)
+        : matchesRunnableCommand(cmd, CHECK_PASS_CMD_RE) ||
           (s.awaitingCheckTarget && runsEditedTarget(cmd, s.awaitingCheckTarget)));
 
     if (isFix) {
@@ -2480,7 +2561,7 @@ export function createStuckTracker({
       }
       stateMutated = true;
     } else {
-      if (isCheckRun && s.pendingAttemptAfterEdit) {
+      if (isCheckRun && !isBgLaunch && s.pendingAttemptAfterEdit) {
         s.pendingAttemptAfterEdit = false;
         s.totalAttempts += 1;
         s.attemptsSinceProgress += 1;
@@ -2512,6 +2593,7 @@ export function createStuckTracker({
 
       if (
         isCheckRun &&
+        !isBgLaunch &&
         (isCheckPass || isCheckFailure || (declaredCheck && matchesDeclaredCheck(cmd, declaredCheck)))
       ) {
         const passed = !isCheckFailure && isCheckPass;
@@ -2569,10 +2651,10 @@ export function createStuckTracker({
         s.steps.find((st) => st.status === "pending");
       if (openStep) {
         s.toolsSinceProgress += 1;
-        if (s.toolsSinceProgress === 10 || (s.toolsSinceProgress > 10 && (s.toolsSinceProgress - 10) % 20 === 0)) {
+        if (s.toolsSinceProgress === 25 || (s.toolsSinceProgress > 25 && (s.toolsSinceProgress - 25) % 25 === 0)) {
           stateMutated = true;
           extraTips.push(
-            `[helm] Progress checklist is stale (${s.toolsSinceProgress} tools since last update; open step: "${openStep.title}"). Call progress({ focus, steps }) to refresh your checklist or mark completed steps.`,
+            `[helm] Progress checklist is stale (${s.toolsSinceProgress} tools since last update; open step: "${openStep.title}"). Call progress({ focus, steps }) to refresh your focus — do NOT mark zero-result or failed experiments "done" (use status: "failed" or action: "disproven").`,
           );
         }
       } else if (
@@ -3150,6 +3232,17 @@ export function resolveShellCheckinMs(options = {}, env = process.env) {
 /**
  * Schedule a one-shot non-destructive check-in when a session stays idle on a background shell.
  */
+function extractScriptTokens(command) {
+  if (typeof command !== "string" || !command) return [];
+  const scripts = new Set();
+  const re = /(?:^|[\s/="'])([A-Za-z0-9._-]+\.(?:py|m?js|ts|sh))\b/g;
+  let m;
+  while ((m = re.exec(command)) !== null) {
+    scripts.add(m[1]);
+  }
+  return [...scripts];
+}
+
 export function createShellWatchdog({
   checkinMs = DEFAULT_SHELL_CHECKIN_MS,
   onCheckin = null,
@@ -3157,6 +3250,7 @@ export function createShellWatchdog({
   clearTimer = clearTimeout,
 } = {}) {
   const pendingBySession = new Map();
+  const activeBySession = new Map();
   const checkedShellIDs = new Set();
   const shellOutPaths = new Map();
 
@@ -3170,13 +3264,34 @@ export function createShellWatchdog({
     }
   }
 
-  function recordToolAfter({ tool, status, text } = {}) {
+  function recordActiveShell(sessionID, shellID, command, outPath = null) {
+    if (!sessionID || !shellID) return;
+    let map = activeBySession.get(sessionID);
+    if (!map) {
+      map = new Map();
+      activeBySession.set(sessionID, map);
+    }
+    const existing = map.get(shellID);
+    map.set(shellID, {
+      command: String(command ?? existing?.command ?? ""),
+      outPath: outPath ?? existing?.outPath ?? null,
+      scripts: extractScriptTokens(String(command ?? existing?.command ?? "")),
+      nudgedEdit: existing?.nudgedEdit ?? false,
+    });
+  }
+
+  function recordToolAfter({ sessionID = null, tool, input = null, status, text } = {}) {
     if (tool !== "shell" || status !== "completed" || typeof text !== "string" || !text) return;
     const idMatch = text.match(/\(shell ID:\s*([^)\s]+)\)/);
     if (!idMatch) return;
+    const shellID = idMatch[1];
     const outMatch = text.match(/Output is streaming to:\s*(\S+)/);
-    if (outMatch) {
-      rememberBounded(shellOutPaths, idMatch[1], outMatch[1]);
+    const outPath = outMatch ? outMatch[1] : null;
+    if (outPath) {
+      rememberBounded(shellOutPaths, shellID, outPath);
+    }
+    if (sessionID) {
+      recordActiveShell(sessionID, shellID, input?.command ?? "", outPath);
     }
   }
 
@@ -3188,14 +3303,74 @@ export function createShellWatchdog({
     pendingBySession.delete(sessionID);
   }
 
-  function cancelShell(shellID) {
+  function cancelShell(shellID, sessionID = null) {
     if (!shellID) return;
     for (const [sid, entry] of pendingBySession.entries()) {
-      if (entry.shellID === shellID) {
+      if (entry.shellID === shellID && (!sessionID || sid === sessionID)) {
         clearTimer(entry.timer);
         pendingBySession.delete(sid);
       }
     }
+    if (sessionID) {
+      const map = activeBySession.get(sessionID);
+      if (map) {
+        map.delete(shellID);
+        if (map.size === 0) activeBySession.delete(sessionID);
+      }
+    } else {
+      for (const [sid, map] of activeBySession.entries()) {
+        map.delete(shellID);
+        if (map.size === 0) activeBySession.delete(sid);
+      }
+    }
+  }
+
+  function getActiveShells(sessionID) {
+    if (!sessionID) return [];
+    const map = activeBySession.get(sessionID);
+    if (!map) return [];
+    return [...map.entries()].map(([shellID, info]) => ({ shellID, ...info }));
+  }
+
+  function evaluateConcurrentBgShell(sessionID, tool, input) {
+    if (!sessionID || tool !== "shell" || input?.background !== true) return { deny: false };
+    const map = activeBySession.get(sessionID);
+    if (!map || map.size === 0) return { deny: false };
+    const nextCmd = String(input?.command ?? "");
+    const nextScripts = extractScriptTokens(nextCmd);
+    const nextNorm = nextCmd.trim().replace(/\s+/g, " ").slice(0, 60);
+    for (const [shellID, info] of map.entries()) {
+      const sharesScript = nextScripts.length > 0 && info.scripts.some((s) => nextScripts.includes(s));
+      const samePrefix =
+        nextScripts.length === 0 &&
+        nextNorm.length > 0 &&
+        info.command.trim().replace(/\s+/g, " ").slice(0, 60) === nextNorm;
+      if (sharesScript || samePrefix) {
+        const shortCmd = info.command.trim().replace(/\s+/g, " ").slice(0, 100);
+        return {
+          deny: true,
+          activeShellIDs: [...map.keys()],
+          message: `[helm] Background shell ${shellID} is still running (${shortCmd}). Check its output or kill it before launching another background run so processes do not collide.`,
+        };
+      }
+    }
+    return { deny: false };
+  }
+
+  function checkActiveBgEditTip(sessionID, tool, input) {
+    if (!sessionID || !LOCKED_WRITE_TOOLS.has(tool)) return null;
+    const map = activeBySession.get(sessionID);
+    if (!map || map.size === 0) return null;
+    const rawPath = input && typeof input === "object" ? (input.filePath || input.path) : null;
+    if (!rawPath) return null;
+    const base = path.basename(String(rawPath));
+    for (const [shellID, info] of map.entries()) {
+      if (!info.nudgedEdit && info.scripts.includes(base)) {
+        info.nudgedEdit = true;
+        return `[helm] Background shell ${shellID} is still running ${base} — kill it before launching a new run so two instances do not collide.`;
+      }
+    }
+    return null;
   }
 
   function onToolBefore({ sessionID, tool, input } = {}) {
@@ -3215,20 +3390,39 @@ export function createShellWatchdog({
   }
 
   function onIdle({ sessionID, background } = {}) {
-    if (!sessionID || checkinMs <= 0 || !Array.isArray(background)) {
+    if (!sessionID || !Array.isArray(background)) {
       cancelSession(sessionID);
       return;
     }
-    const ownedShells = background.filter(
-      (b) => b && b.kind === "shell" && b.sessionID === sessionID && b.shellID && !checkedShellIDs.has(b.shellID),
+    const liveOwned = background.filter(
+      (b) => b && b.kind === "shell" && b.sessionID === sessionID && b.shellID,
     );
+    const liveIds = new Set(liveOwned.map((b) => b.shellID));
+    const existingActive = activeBySession.get(sessionID);
+    if (existingActive) {
+      for (const sid of [...existingActive.keys()]) {
+        if (!liveIds.has(sid)) existingActive.delete(sid);
+      }
+      if (existingActive.size === 0) activeBySession.delete(sessionID);
+    }
+    for (const b of liveOwned) {
+      recordActiveShell(sessionID, b.shellID, b.command ?? "", shellOutPaths.get(b.shellID) ?? null);
+    }
+    const existing = pendingBySession.get(sessionID);
+    if (existing && !liveIds.has(existing.shellID)) {
+      cancelSession(sessionID);
+    }
+    if (checkinMs <= 0) {
+      cancelSession(sessionID);
+      return;
+    }
+    const ownedShells = liveOwned.filter((b) => !checkedShellIDs.has(b.shellID));
     if (ownedShells.length === 0) {
       cancelSession(sessionID);
       return;
     }
     const target = ownedShells[0];
-    const existing = pendingBySession.get(sessionID);
-    if (existing && existing.shellID === target.shellID) return;
+    if (existing && existing.shellID === target.shellID && liveIds.has(existing.shellID)) return;
 
     cancelSession(sessionID);
     const timer = setTimer(() => {
@@ -3256,6 +3450,7 @@ export function createShellWatchdog({
       clearTimer(entry.timer);
     }
     pendingBySession.clear();
+    activeBySession.clear();
     checkedShellIDs.clear();
     shellOutPaths.clear();
   }
@@ -3264,6 +3459,9 @@ export function createShellWatchdog({
     recordToolAfter,
     onToolBefore,
     onIdle,
+    evaluateConcurrentBgShell,
+    checkActiveBgEditTip,
+    getActiveShells,
     cancelSession,
     cancelShell,
     dispose,

@@ -19,6 +19,12 @@ import {
   type SessionGuardState,
   type StepStatus,
 } from "./rpc.js"
+import {
+  deriveSessionStateFromMessages,
+  extractRpcEventSessionId,
+  isRpcNotFoundResponse,
+  sessionStateKey,
+} from "./remote-fallback.js"
 
 declare function require(name: string): any
 
@@ -76,28 +82,82 @@ function stepColor(status: StepStatus): string {
 module.exports = plugin.defineWindow((ctx: any) => {
   const Sessions = ctx.GetService("Sessions")
   const Server = ctx.GetService("Server")
+  const Servers = (() => {
+    try {
+      return ctx.GetService("Servers")
+    } catch {
+      return null
+    }
+  })()
   const Layout = ctx.GetService("Layout")
   const Toast = ctx.GetService("Toast")
   const Links = ctx.GetService("Links")
 
   const states = new Map<string, SessionGuardState>()
   const inFlight = new Set<string>()
-  const pending = new Set<string>()
+  const pending = new Map<string, { sessionID: string; serverId: string; directory?: string }>()
   const timelineFilterBySession = new Map<string, TimelineFilter>()
   const timelineExpandedBySession = new Map<string, boolean>()
   const ruledOutExpandedBySession = new Map<string, boolean>()
   const expandedRowsBySession = new Map<string, Set<string>>()
-  let lastError: string | null = null
+  const lastErrorByKey = new Map<string, string>()
+  const nextAllowedFetchAt = new Map<string, number>()
+  const rpcUnavailableServers = new Set<string>()
 
-  function isRowExpanded(sessionID: string, rowKey: string): boolean {
-    return expandedRowsBySession.get(sessionID)?.has(rowKey) === true
+  function resolveServerId(sessionID: string, explicitServer?: string): string {
+    if (typeof explicitServer === "string" && explicitServer.trim()) {
+      return explicitServer.trim()
+    }
+    try {
+      const routed = Sessions.Routed?.()
+      if (routed?.id === sessionID && typeof routed.serverId === "string" && routed.serverId) {
+        return routed.serverId
+      }
+      const open = Sessions.Open?.()
+      if (Array.isArray(open)) {
+        const hit = open.find((s: any) => s?.id === sessionID && typeof s?.serverId === "string" && s.serverId)
+        if (hit) return hit.serverId
+      }
+      const got = Sessions.Get?.(sessionID)
+      if (got && typeof got.serverId === "string" && got.serverId) {
+        return got.serverId
+      }
+      const cur = Servers?.Current?.()
+      if (typeof cur === "string" && cur) return cur
+    } catch {
+      // Fail open to local.
+    }
+    return "local"
   }
 
-  function toggleRow(sessionID: string, rowKey: string) {
-    let set = expandedRowsBySession.get(sessionID)
+  function resolveDirectory(sessionID: string, serverId: string, explicitDir?: string): string | undefined {
+    if (typeof explicitDir === "string" && explicitDir.trim()) {
+      return explicitDir
+    }
+    try {
+      const got = Sessions.Get?.(sessionID, serverId) ?? Sessions.Get?.(sessionID)
+      if (got && typeof got.directory === "string" && got.directory) {
+        return got.directory
+      }
+      const routed = Sessions.Routed?.()
+      if (routed?.id === sessionID && typeof routed.directory === "string" && routed.directory) {
+        return routed.directory
+      }
+    } catch {
+      // Fail open.
+    }
+    return undefined
+  }
+
+  function isRowExpanded(stateKey: string, rowKey: string): boolean {
+    return expandedRowsBySession.get(stateKey)?.has(rowKey) === true
+  }
+
+  function toggleRow(stateKey: string, rowKey: string) {
+    let set = expandedRowsBySession.get(stateKey)
     if (!set) {
       set = new Set()
-      expandedRowsBySession.set(sessionID, set)
+      expandedRowsBySession.set(stateKey, set)
     }
     if (set.has(rowKey)) set.delete(rowKey)
     else set.add(rowKey)
@@ -139,53 +199,120 @@ module.exports = plugin.defineWindow((ctx: any) => {
     }
   }
 
-  async function refreshSession(sessionID: string, directory?: string) {
+  async function refreshSession(
+    sessionID: string,
+    directory?: string,
+    explicitServer?: string,
+    opts?: { force?: boolean },
+  ) {
     if (!sessionID) return
-    if (inFlight.has(sessionID)) {
-      pending.add(sessionID)
+    const serverId = resolveServerId(sessionID, explicitServer)
+    const key = sessionStateKey(serverId, sessionID)
+    if (opts?.force) {
+      rpcUnavailableServers.delete(serverId)
+      nextAllowedFetchAt.delete(key)
+    }
+    if (inFlight.has(key)) {
+      pending.set(key, { sessionID, serverId, directory })
       return
     }
-    inFlight.add(sessionID)
+    inFlight.add(key)
     try {
-      const dir = directory || Sessions.Get(sessionID)?.directory
-      const query = dir ? `?location%5Bdirectory%5D=${Server.EncodeUri(dir)}` : ""
-      const res = await Server.RequestAsync(
-        "POST",
-        `/api/rpc/helm/getSessionState${query}`,
-        { input: { sessionID } },
+      const dir = resolveDirectory(sessionID, serverId, directory)
+      const reqOpts = serverId ? { server: serverId, timeout: 10 } : { timeout: 10 }
+
+      if (!rpcUnavailableServers.has(serverId)) {
+        const query = dir ? `?location%5Bdirectory%5D=${Server.EncodeUri(dir)}` : ""
+        let res = await Server.RequestAsync(
+          "POST",
+          `/api/rpc/helm/getSessionState${query}`,
+          { input: { sessionID } },
+          reqOpts,
+        )
+        if (isRpcNotFoundResponse(res) && dir) {
+          res = await Server.RequestAsync(
+            "POST",
+            "/api/rpc/helm/getSessionState",
+            { input: { sessionID } },
+            reqOpts,
+          )
+        }
+        const payload = res?.json?.output ?? res?.json?.data ?? res?.json?.result ?? res?.json
+        if (res?.ok && isSessionGuardState(payload)) {
+          lastErrorByKey.delete(key)
+          nextAllowedFetchAt.delete(key)
+          const prev = states.get(key)
+          states.set(key, payload)
+          notifyIfNeeded(prev, payload)
+          refreshUI()
+          return
+        }
+        if (isRpcNotFoundResponse(res)) {
+          rpcUnavailableServers.add(serverId)
+        } else if (res && !res.ok) {
+          const msg = `RPC ${res.status}: ${res.error ?? res.text ?? "error"}`
+          lastErrorByKey.set(key, msg)
+          nextAllowedFetchAt.set(key, Date.now() + 5000)
+          console.warn("[helm]", msg)
+          refreshUI()
+          return
+        } else {
+          const msg = `RPC unexpected payload: ${String(res?.text ?? "").slice(0, 120)}`
+          lastErrorByKey.set(key, msg)
+          nextAllowedFetchAt.set(key, Date.now() + 5000)
+          console.warn("[helm]", msg)
+          refreshUI()
+          return
+        }
+      }
+
+      const fallbackRes = await Server.RequestAsync(
+        "GET",
+        `/api/session/${Server.EncodeUri(sessionID)}/message?limit=100&order=desc`,
+        undefined,
+        reqOpts,
       )
-      const payload = res?.json?.output ?? res?.json?.data ?? res?.json?.result ?? res?.json
-      if (res?.ok && isSessionGuardState(payload)) {
-        lastError = null
-        const prev = states.get(sessionID)
-        states.set(sessionID, payload)
-        notifyIfNeeded(prev, payload)
-        refreshUI()
-      } else if (res && !res.ok) {
-        lastError = `RPC ${res.status}: ${res.error ?? res.text ?? "error"}`
-        console.warn("[helm]", lastError)
+      if (fallbackRes?.ok && fallbackRes.json !== undefined) {
+        const derived = deriveSessionStateFromMessages(sessionID, fallbackRes.json)
+        lastErrorByKey.delete(key)
+        nextAllowedFetchAt.set(key, Date.now() + 1500)
+        states.set(key, derived)
         refreshUI()
       } else {
-        lastError = `RPC unexpected payload: ${String(res?.text ?? "").slice(0, 120)}`
-        console.warn("[helm]", lastError)
+        const msg = fallbackRes
+          ? `Fallback ${fallbackRes.status}: ${fallbackRes.error ?? fallbackRes.text ?? "error"}`
+          : "Fallback request returned empty response"
+        lastErrorByKey.set(key, msg)
+        nextAllowedFetchAt.set(key, Date.now() + 5000)
+        console.warn("[helm]", msg)
         refreshUI()
       }
     } catch (err) {
-      lastError = String(err)
+      lastErrorByKey.set(key, String(err))
+      nextAllowedFetchAt.set(key, Date.now() + 5000)
       console.error("[helm] getSessionState error:", err)
       refreshUI()
     } finally {
-      inFlight.delete(sessionID)
-      if (pending.delete(sessionID)) {
-        void refreshSession(sessionID, directory)
+      inFlight.delete(key)
+      const queued = pending.get(key)
+      if (queued) {
+        pending.delete(key)
+        void refreshSession(queued.sessionID, queued.directory, queued.serverId)
       }
     }
   }
 
-  function getOrFetch(sessionID: string, directory?: string): SessionGuardState | undefined {
-    const existing = states.get(sessionID)
-    if (!existing && !inFlight.has(sessionID)) {
-      void refreshSession(sessionID, directory)
+  function getOrFetch(
+    sessionID: string,
+    directory?: string,
+    explicitServer?: string,
+  ): SessionGuardState | undefined {
+    const serverId = resolveServerId(sessionID, explicitServer)
+    const key = sessionStateKey(serverId, sessionID)
+    const existing = states.get(key)
+    const allowedAt = nextAllowedFetchAt.get(key) ?? 0
+    if (!existing && !inFlight.has(key) && Date.now() >= allowedAt) {
+      void refreshSession(sessionID, directory, serverId)
     }
     return existing
   }
@@ -332,7 +459,13 @@ module.exports = plugin.defineWindow((ctx: any) => {
         shrink: true,
         hover: "surface-hover",
         hoverTransition: 0.14,
-        onPress: () => Links.Open({ href: label }),
+        onPress: () => {
+          try {
+            Links.Open({ href: label })
+          } catch {
+            // Fail open on non-local paths.
+          }
+        },
       },
       [
         ui.text(label, { ...MICRO, mono: true, color: "text-faint", truncate: true, shrink: true }),
@@ -434,7 +567,10 @@ module.exports = plugin.defineWindow((ctx: any) => {
       }
     },
     renderMenu(_view: any, props: { sessionId: string; directory: string }) {
-      const state = getOrFetch(props.sessionId, props.directory)
+      const serverId = resolveServerId(props.sessionId)
+      const stateKey = sessionStateKey(serverId, props.sessionId)
+      const state = getOrFetch(props.sessionId, props.directory, serverId)
+      const lastError = lastErrorByKey.get(stateKey) ?? null
       if (!state || !state.hasActivity) {
         return ui.col({ pad: 10, w: "full" }, [
           ui.text("No edits or verification runs recorded in this session yet.", {
@@ -528,7 +664,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
             variant: "ghost-muted",
             size: "small",
             onPress: () => {
-              void refreshSession(props.sessionId, props.directory)
+              void refreshSession(props.sessionId, props.directory, undefined, { force: true })
             },
           }),
         ]),
@@ -549,7 +685,10 @@ module.exports = plugin.defineWindow((ctx: any) => {
           ]),
         ])
 
-      const state = getOrFetch(props.sessionId, props.directory)
+      const serverId = resolveServerId(props.sessionId)
+      const stateKey = sessionStateKey(serverId, props.sessionId)
+      const state = getOrFetch(props.sessionId, props.directory, serverId)
+      const lastError = lastErrorByKey.get(stateKey) ?? null
       if (!state || !state.hasActivity) {
         return wrapContent([
           ui.col(
@@ -587,9 +726,9 @@ module.exports = plugin.defineWindow((ctx: any) => {
       const liveFocus = getLiveFocus(state)
       const stale = isChecklistStale(state)
       const allTimeline = formatEvolutionTimeline(state.evolution)
-      const activeFilter = timelineFilterBySession.get(props.sessionId) ?? "all"
+      const activeFilter = timelineFilterBySession.get(stateKey) ?? "all"
       const filteredTimeline = filterTimelineItems(allTimeline, activeFilter)
-      const timelineExpanded = timelineExpandedBySession.get(props.sessionId) === true
+      const timelineExpanded = timelineExpandedBySession.get(stateKey) === true
       const visibleTimeline = filteredTimeline.slice(0, timelineExpanded ? 24 : 6)
       const checkSummary = summarizeChecks(state.evolution, 8)
       const hasCheckSection = Boolean(state.lastCheck || state.plan.check)
@@ -602,7 +741,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
             ? "Ready"
             : undefined
       const ruledOutAll = state.disproven.length > 0 ? [...state.disproven].reverse() : []
-      const ruledOutExpanded = ruledOutExpandedBySession.get(props.sessionId) === true
+      const ruledOutExpanded = ruledOutExpandedBySession.get(stateKey) === true
       const visibleRuledOut = ruledOutExpanded ? ruledOutAll : ruledOutAll.slice(0, 3)
       const now = Date.now()
       const lastTs = state.progressUpdatedAt ?? state.evolution[state.evolution.length - 1]?.ts
@@ -637,7 +776,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
         const st = steps[idx]
         const rowKey = `step-${idx}-${st.title}`
         const canExpand = Boolean(st.note)
-        const expanded = canExpand && isRowExpanded(props.sessionId, rowKey)
+        const expanded = canExpand && isRowExpanded(stateKey, rowKey)
         const isActive = st.status === "in_progress"
         const isFailed = st.status === "failed"
         const isLastStep = idx === steps.length - 1
@@ -649,7 +788,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
             hasTopLine: stepsRows.length > 0,
             expanded: isActive || expanded,
             clickable: canExpand,
-            onPress: canExpand ? () => toggleRow(props.sessionId, rowKey) : undefined,
+            onPress: canExpand ? () => toggleRow(stateKey, rowKey) : undefined,
             children: [
               isActive
                 ? ui.loader({ size: 12 })
@@ -706,7 +845,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
           const hasDetails = Boolean(
             (item.subtitle && (!link || item.subtitle !== linkSource)) || (item.evidence && !link),
           )
-          const expanded = hasDetails && isRowExpanded(props.sessionId, rowKey)
+          const expanded = hasDetails && isRowExpanded(stateKey, rowKey)
           const isLastItem = idx === visibleTimeline.length - 1 && !timelineHasFooter
           const hasRightFill = Boolean(link && linkSource) || Boolean(item.subtitle && !expanded)
           timelineRows.push(
@@ -717,7 +856,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
               hasTopLine: timelineRows.length > 0,
               expanded,
               clickable: hasDetails,
-              onPress: hasDetails ? () => toggleRow(props.sessionId, rowKey) : undefined,
+              onPress: hasDetails ? () => toggleRow(stateKey, rowKey) : undefined,
               children: [
                 ui.icon(vis.icon, { size: 13, color: vis.color }),
                 ui.text(item.title, {
@@ -775,7 +914,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
                 ? "Show fewer"
                 : `Show ${Math.min(24, filteredTimeline.length) - 6} more${filteredTimeline.length > 24 ? ` (${filteredTimeline.length} total)` : ""}`,
               () => {
-                timelineExpandedBySession.set(props.sessionId, !timelineExpanded)
+                timelineExpandedBySession.set(stateKey, !timelineExpanded)
                 panel?.Refresh?.()
               },
             ),
@@ -795,7 +934,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
           evText && (!parsed || (evText !== bareToken && !evText.startsWith(`${bareToken}:`))),
         )
         const canExpand = hasExtraText || item.hypothesis.length > 48
-        const expanded = canExpand && isRowExpanded(props.sessionId, rowKey)
+        const expanded = canExpand && isRowExpanded(stateKey, rowKey)
         const isLastItem = idx === visibleRuledOut.length - 1 && !ruledOutHasFooter
         ruledOutRows.push(
           renderLedgerRow({
@@ -805,7 +944,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
             hasTopLine: ruledOutRows.length > 0,
             expanded,
             clickable: canExpand,
-            onPress: canExpand ? () => toggleRow(props.sessionId, rowKey) : undefined,
+            onPress: canExpand ? () => toggleRow(stateKey, rowKey) : undefined,
             children: [
               ui.icon("x", { size: 13, color: "status-warning" }),
               ui.text(item.hypothesis, {
@@ -845,7 +984,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
             "disp-more",
             ruledOutExpanded ? "Show fewer" : `Show ${ruledOutAll.length - 3} earlier`,
             () => {
-              ruledOutExpandedBySession.set(props.sessionId, !ruledOutExpanded)
+              ruledOutExpandedBySession.set(stateKey, !ruledOutExpanded)
               panel?.Refresh?.()
             },
           ),
@@ -889,7 +1028,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
                   hoverTransition: 0.18,
                   help: "Refresh session progress",
                   onPress: () => {
-                    void refreshSession(props.sessionId, props.directory)
+                    void refreshSession(props.sessionId, props.directory, serverId, { force: true })
                   },
                 },
                 [ui.icon("refresh", { size: 13, color: "icon-weak" })],
@@ -964,8 +1103,8 @@ module.exports = plugin.defineWindow((ctx: any) => {
                         ] as const
                       ).map((tab) =>
                         modeBtn(`tl-tab-${tab.id}`, tab.label, activeFilter === tab.id, () => {
-                          timelineFilterBySession.set(props.sessionId, tab.id)
-                          timelineExpandedBySession.set(props.sessionId, false)
+                          timelineFilterBySession.set(stateKey, tab.id)
+                          timelineExpandedBySession.set(stateKey, false)
                           panel?.Refresh?.()
                         }),
                       ),
@@ -1113,35 +1252,82 @@ module.exports = plugin.defineWindow((ctx: any) => {
     },
   })
 
-  const eventSub = Server.OnEvent("rpc.helm.updated").Connect((ev: any) => {
-    const sid = ev?.data?.sessionID
-    if (typeof sid === "string" && sid) {
-      void refreshSession(sid, ev?.directory)
+  function subscribeServerEvent(prefix: string, handler: (ev: any) => void) {
+    try {
+      return Server.OnEvent(prefix, { server: "*" }).Connect(handler)
+    } catch {
+      return Server.OnEvent(prefix).Connect(handler)
+    }
+  }
+
+  const eventSub = subscribeServerEvent("rpc.helm.updated", (ev: any) => {
+    const sid = extractRpcEventSessionId(ev)
+    const srv = typeof ev?.serverId === "string" ? ev.serverId : typeof ev?.server === "string" ? ev.server : undefined
+    if (srv) rpcUnavailableServers.delete(srv)
+    if (sid) {
+      void refreshSession(sid, ev?.directory, srv)
     }
   })
 
   const routedSub = Sessions.RoutedChanged.Connect((session: any) => {
     if (session?.id) {
-      void refreshSession(session.id, session.directory)
+      void refreshSession(session.id, session.directory, session.serverId)
       refreshUI()
     }
   })
 
-  const sessionSub = Server.OnEvent("session.step.ended").Connect((ev: any) => {
+  const sessionSub = subscribeServerEvent("session.step.ended", (ev: any) => {
     const sid = ev?.data?.sessionID
+    const srv = typeof ev?.serverId === "string" ? ev.serverId : typeof ev?.server === "string" ? ev.server : undefined
     if (typeof sid === "string" && sid) {
-      void refreshSession(sid, ev?.directory)
+      void refreshSession(sid, ev?.directory, srv)
     }
   })
 
+  const toolSub = subscribeServerEvent("session.tool.", (ev: any) => {
+    if (ev?.type !== "session.tool.ended" && ev?.type !== "session.tool.completed") return
+    const sid = ev?.data?.sessionID
+    const srv = typeof ev?.serverId === "string" ? ev.serverId : typeof ev?.server === "string" ? ev.server : undefined
+    if (typeof sid === "string" && sid && srv && rpcUnavailableServers.has(srv)) {
+      void refreshSession(sid, ev?.directory, srv)
+    }
+  })
+
+  const connectedSub =
+    Server.Connected && typeof Server.Connected.Connect === "function"
+      ? Server.Connected.Connect((up: boolean) => {
+          if (!up) return
+          rpcUnavailableServers.clear()
+          nextAllowedFetchAt.clear()
+          const routed = Sessions.Routed()
+          if (routed?.id) {
+            void refreshSession(routed.id, routed.directory, routed.serverId)
+          }
+        })
+      : null
+
+  const serversChangedSub =
+    Servers?.Changed && typeof Servers.Changed.Connect === "function"
+      ? Servers.Changed.Connect(() => {
+          nextAllowedFetchAt.clear()
+          const routed = Sessions.Routed()
+          if (routed?.id) {
+            void refreshSession(routed.id, routed.directory, routed.serverId)
+          }
+        })
+      : null
+
   const initial = Sessions.Routed()
   if (initial?.id) {
-    void refreshSession(initial.id, initial.directory)
+    void refreshSession(initial.id, initial.directory, initial.serverId)
   }
 
   ctx.Disposing.Connect(() => {
     eventSub?.Disconnect?.()
     sessionSub?.Disconnect?.()
+    toolSub?.Disconnect?.()
     routedSub?.Disconnect?.()
+    connectedSub?.Disconnect?.()
+    serversChangedSub?.Disconnect?.()
   })
 })

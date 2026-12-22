@@ -10,6 +10,7 @@ import {
   createStuckTracker,
   enrichSubagentDescription,
   evaluateShellPermission,
+  evaluateSubagentRouting,
   evaluateWriteFootgun,
   getSubagentKind,
   injectDirectivesIntoSubagentInput,
@@ -368,6 +369,10 @@ export default {
               if (!msg.metadata.state || msg.metadata.state === "completed") {
                 tracker.clearActiveCriticChild(event.sessionID, msg.metadata.childID);
               }
+            } else if (msg?.metadata?.source === "shell" && msg.metadata.shellID) {
+              if (!msg.metadata.state || msg.metadata.state !== "running") {
+                shellWatchdog.cancelShell(msg.metadata.shellID, event.sessionID);
+              }
             }
           }
         }
@@ -411,8 +416,13 @@ export default {
                   ...sharedBullets,
                 ];
           if (directives.length > 0) {
-            lines.push("", "Pinned User Directives (MUST survive compaction verbatim):");
-            for (const dir of directives) lines.push(`- ${dir}`);
+            lines.push("", "Pinned User Directives (chronological — the LATEST directive supersedes earlier conflicting goals):");
+            for (let i = 0; i < directives.length; i += 1) {
+              const tag = directives.length > 1 && i === directives.length - 1
+                ? "[LATEST — ACTIVE GOAL] "
+                : `[Turn ${i + 1}] `;
+              lines.push(`- ${tag}${directives[i]}`);
+            }
           }
           if (ledgerSection) {
             lines.push("", ledgerSection);
@@ -444,6 +454,28 @@ export default {
       const lockCheck = modeTracker.evaluateLockedTool(mode, event.tool, event.input);
       if (lockCheck.deny) {
         throw new Error(lockCheck.message);
+      }
+      const bgCollision = event.sessionID
+        ? shellWatchdog.evaluateConcurrentBgShell(event.sessionID, event.tool, event.input)
+        : { deny: false };
+      if (bgCollision.deny) {
+        logGuardEvent(
+          "bg_shell_collision",
+          { activeShellIDs: bgCollision.activeShellIDs },
+          event.sessionID,
+          lastModelBySession,
+        );
+        throw new Error(bgCollision.message);
+      }
+      const routeCheck = evaluateSubagentRouting(event.tool, event.input);
+      if (routeCheck.deny) {
+        logGuardEvent(
+          "subagent_routing_denied",
+          { reason: routeCheck.reason },
+          event.sessionID ?? null,
+          lastModelBySession,
+        );
+        throw new Error(routeCheck.message);
       }
       const gateCheck = event.sessionID
         ? tracker.evaluateGatedEdit(event.sessionID, event.tool, event.input)
@@ -517,10 +549,11 @@ export default {
         }
         const footgun = evaluateWriteFootgun(event.tool, event.input);
         const resultText = extractResultText(event.result);
+        const subKind = getSubagentKind(event.tool, event.input);
         if (
           event.status === "completed" &&
           (event.tool === "subagent" || event.tool === "task" || event.tool === "agent") &&
-          getSubagentKind(event.tool, event.input) === "critic" &&
+          (subKind === "critic" || subKind === "general") &&
           event.result?.metadata?.status !== "completed"
         ) {
           let childID = event.result?.metadata?.sessionID;
@@ -532,14 +565,19 @@ export default {
             }
           }
           if (childID) {
-            tracker.registerActiveCriticChild(event.sessionID, childID);
+            tracker.registerActiveCriticChild(event.sessionID, childID, subKind);
           }
         }
         shellWatchdog.recordToolAfter({
+          sessionID: event.sessionID,
           tool: event.tool,
+          input: event.input,
           status: event.status,
           text: resultText,
         });
+        const bgEditTip = event.status === "completed"
+          ? shellWatchdog.checkActiveBgEditTip(event.sessionID, event.tool, event.input)
+          : null;
         const nudge = tracker.recordToolAfter({
           sessionID: event.sessionID,
           agent: event.agent,
@@ -549,7 +587,7 @@ export default {
           text: resultText,
           errorMessage: event.error?.message,
         });
-        const note = [unlockNote, footgun.deny ? footgun.message : null, nudge].filter(Boolean).join("\n\n");
+        const note = [unlockNote, footgun.deny ? footgun.message : null, bgEditTip, nudge].filter(Boolean).join("\n\n");
         if (note && event.status === "completed") {
           event.result = appendNudgeToResult(event.result, note);
         }

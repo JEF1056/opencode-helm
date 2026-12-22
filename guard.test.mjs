@@ -19,6 +19,7 @@ import {
   createStuckTracker,
   enrichSubagentDescription,
   evaluateShellPermission,
+  evaluateSubagentRouting,
   evaluateWriteFootgun,
   getSubagentKind,
   injectDirectivesIntoSubagentInput,
@@ -2522,19 +2523,19 @@ test("stale checklist nudges model, while-sleep polling is denied, and edit time
     assert.match(res.message, /while\/until sleep loop/i);
   }
   const allowedRetry = evaluateShellPermission(
-    "for i in $(seq 1 5); do timeout 300 .venv/bin/python -u progression.py > log 2>&1; grep -q OK log && break; sleep 5; done",
+    "for i in $(seq 1 3); do timeout 60 .venv/bin/python -u progression.py > log 2>&1; grep -q OK log && break; sleep 5; done",
     { agent: "build" },
   );
   assert.equal(allowedRetry.deny, false);
 
-  // 2. Stale checklist nudges at 10 and 30 tools, resets on recordProgress
+  // 2. Stale checklist nudges at 25 and 50 tools, resets on recordProgress
   const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null });
   tracker.recordProgress("stale-nudge", {
     goal: "Fix mission loop",
     focus: "Debugging",
     steps: [{ title: "Prove M6 R0x87", status: "in_progress" }],
   });
-  for (let i = 0; i < 9; i += 1) {
+  for (let i = 0; i < 24; i += 1) {
     const n = tracker.recordToolAfter({
       sessionID: "stale-nudge",
       tool: "read",
@@ -2544,19 +2545,19 @@ test("stale checklist nudges model, while-sleep polling is denied, and edit time
     });
     assert.equal(n, null);
   }
-  const nudge10 = tracker.recordToolAfter({
+  const nudge25 = tracker.recordToolAfter({
     sessionID: "stale-nudge",
     tool: "read",
-    input: { filePath: "a.py", offset: 450 },
+    input: { filePath: "a.py", offset: 1200 },
     status: "completed",
     text: "ok",
   });
-  assert.match(nudge10, /Progress checklist is stale \(10 tools/);
-  assert.match(nudge10, /Prove M6 R0x87/);
-  assert.match(nudge10, /progress\(\{ focus, steps \}\)/);
+  assert.match(nudge25, /Progress checklist is stale \(25 tools/);
+  assert.match(nudge25, /Prove M6 R0x87/);
+  assert.match(nudge25, /do NOT mark zero-result or failed experiments "done"/);
 
-  let nudge30 = null;
-  for (let i = 10; i < 30; i += 1) {
+  let nudge50 = null;
+  for (let i = 25; i < 50; i += 1) {
     const n = tracker.recordToolAfter({
       sessionID: "stale-nudge",
       tool: "read",
@@ -2564,9 +2565,9 @@ test("stale checklist nudges model, while-sleep polling is denied, and edit time
       status: "completed",
       text: "ok",
     });
-    if (i === 29) nudge30 = n;
+    if (i === 49) nudge50 = n;
   }
-  assert.match(nudge30, /Progress checklist is stale \(30 tools/);
+  assert.match(nudge50, /Progress checklist is stale \(50 tools/);
 
   tracker.recordProgress("stale-nudge", { focus: "Refreshed" });
   assert.equal(tracker.getSessionState("stale-nudge").toolsSinceProgress, 0);
@@ -2664,16 +2665,17 @@ test("self-recovery gates zero-progress /tmp probes at 3 attempts, unlocks via a
   assert.equal(multDeny.deny, true);
   assert.match(multDeny.message, /900s x 3 = 2700s/);
 
-  const longAsk = evaluateShellPermission("timeout 600 .venv/bin/python -u progression.py", { agent: "build" });
-  assert.equal(longAsk.effect, "ask");
-  assert.equal(longAsk.ask, true);
-  assert.match(longAsk.message, /Long shell timeout/);
+  const longDeny = evaluateShellPermission("timeout 600 .venv/bin/python -u progression.py", { agent: "build" });
+  assert.equal(longDeny.effect, "deny");
+  assert.equal(longDeny.deny, true);
+  assert.match(longDeny.message, /Long shell timeout.*denied/);
 
-  const multAsk = evaluateShellPermission(
+  const multDeny2 = evaluateShellPermission(
     "for i in $(seq 1 5); do timeout 300 .venv/bin/python -u progression.py > /tmp/log 2>&1; grep -q OK /tmp/log && break; sleep 5; done",
     { agent: "build" },
   );
-  assert.equal(multAsk.effect, "ask");
+  assert.equal(multDeny2.effect, "deny");
+  assert.equal(multDeny2.deny, true);
 
   for (const allowedCmd of [
     "timeout 15 bash -c 'until curl -sf http://localhost:3000/health; do sleep 1; done'",
@@ -2808,4 +2810,262 @@ test("wall-clock stall, missing checklist nudge, masked timeout failure detectio
   wd.onToolBefore({ sessionID: "s-bg", tool: "shell", input: { command: "tail -20 /tmp/sh_bg1.out" } });
   assert.equal(scheduled.size, 0);
   wd.dispose();
+});
+
+test("helm audit fixes: bg shell cancel/collision, zero-result milestone preservation, chained check parsing, subagent routing, and compaction goal tags", async () => {
+  // 1. isNonCheckShell evaluates NON_EXEC_CHECK_RE per segment
+  assert.equal(isNonCheckShell('.venv/bin/python -c "import ast; ast.parse(open(\'a.py\').read())"'), true);
+  assert.equal(
+    isNonCheckShell('.venv/bin/python -c "import ast; ast.parse(open(\'a.py\').read())" && CHAR=JEF1056 timeout 120 .venv/bin/python -u progression.py'),
+    false,
+  );
+
+  // 2. Zero-result done steps & updates during consecutiveCheckFailures do not wipe stall/breaker counters
+  let now = 1_000_000;
+  const tracker = createStuckTracker({ directivesPath: null, ledgerPath: null, nowFn: () => now });
+  tracker.recordProgress("zr-1", {
+    goal: "Farm gear",
+    focus: "Testing",
+    steps: [{ title: "Sweep all Path-A repeats for gear", status: "in_progress" }],
+  });
+  tracker.recordToolAfter({ sessionID: "zr-1", tool: "edit", input: { filePath: "/repo/progression.py" }, status: "completed", text: "ok" });
+  tracker.recordToolAfter({ sessionID: "zr-1", tool: "shell", input: { command: "timeout 120 .venv/bin/python -u progression.py" }, status: "completed", text: "Traceback: boom" });
+  assert.equal(tracker.getSessionState("zr-1").attemptsSinceProgress, 1);
+
+  const summary = tracker.recordProgress("zr-1", {
+    steps: [{ title: "Sweep all Path-A repeats for gear", status: "done", note: "36 runs, gear=0, trash-only" }],
+  });
+  assert.match(summary, /zero-result\/failed step notes do not reset/);
+  assert.equal(tracker.getSessionState("zr-1").attemptsSinceProgress, 1);
+  assert.equal(tracker.getSessionState("zr-1").lastCheck?.passed, false);
+
+  // 3. background: true launch stub and empty redirected log do not count as check pass
+  tracker.recordToolAfter({ sessionID: "zr-1", tool: "edit", input: { filePath: "/repo/progression.py" }, status: "completed", text: "ok" });
+  tracker.recordToolAfter({
+    sessionID: "zr-1",
+    tool: "shell",
+    input: { command: "timeout 120 .venv/bin/python -u progression.py > /tmp/out.log 2>&1", background: true },
+    status: "completed",
+    text: "Command moved to the background (shell ID: sh_stub1).",
+  });
+  assert.equal(tracker.getSessionState("zr-1").lastCheck?.passed, false);
+  tracker.recordToolAfter({
+    sessionID: "zr-1",
+    tool: "shell",
+    input: { command: "timeout 120 .venv/bin/python -u progression.py > /tmp/out.log 2>&1" },
+    status: "completed",
+    text: "",
+  });
+  assert.equal(tracker.getSessionState("zr-1").lastCheck?.passed, false);
+
+  // 4. evaluateSubagentRouting catches antigravity & read-only general misroutes
+  assert.equal(
+    evaluateSubagentRouting("subagent", { agent: "general", description: "Antigravity: locked rift", prompt: "analyze" }).deny,
+    true,
+  );
+  assert.equal(
+    evaluateSubagentRouting("subagent", { agent: "general", description: "Fresh eyes", prompt: "Read-only: inspect files. Do NOT write files or run the game." }).deny,
+    true,
+  );
+  assert.equal(
+    evaluateSubagentRouting("subagent", { agent: "general", description: "Implement parser", prompt: "Edit src/parser.py" }).deny,
+    false,
+  );
+  assert.equal(
+    evaluateSubagentRouting("subagent", { agent: "analyst", description: "Read-only", prompt: "Read-only: inspect files. Do NOT write files." }).deny,
+    false,
+  );
+
+  // 5. plugin.setup integration: shell completion cancels watchdog & collision guard, general subagent edit warning, compaction goal tags
+  const prevTelemetry = process.env.OPENCODE_HELM_TELEMETRY;
+  process.env.OPENCODE_HELM_TELEMETRY = "0";
+  const hooks = {};
+  const teardown = await plugin.setup({
+    options: { directivesPath: null, shellCheckinSeconds: 60 },
+    location: { directory: os.tmpdir() },
+    permission: { async hook() {} },
+    session: {
+      async hook(name, cb) {
+        hooks[`session.${name}`] = cb;
+      },
+    },
+    tool: {
+      async hook(name, cb) {
+        hooks[`tool.${name}`] = cb;
+      },
+    },
+  });
+  try {
+    hooks["session.prompt"]({ sessionID: "p-int", prompt: { text: "Fix AC_Mission1Hard" } });
+    hooks["session.prompt"]({ sessionID: "p-int", prompt: { text: "Instead farm Capstone until legendary drops" } });
+    const cmpEv = { sessionID: "p-int", system: [] };
+    hooks["session.compaction"](cmpEv);
+    assert.match(cmpEv.system[0].text, /\[Turn 1\] Fix AC_Mission1Hard/);
+    assert.match(cmpEv.system[0].text, /\[LATEST — ACTIVE GOAL\] Instead farm Capstone until legendary drops/);
+
+    // Antigravity misroute throws in execute.before
+    assert.throws(
+      () => hooks["tool.execute.before"]({
+        sessionID: "p-int",
+        tool: "subagent",
+        input: { agent: "general", description: "Antigravity: help", prompt: "second opinion" },
+      }),
+      /call the `antigravity` tool directly/,
+    );
+
+    // Background shell collision guard + edit warning + clear on context completion
+    hooks["tool.execute.after"]({
+      sessionID: "p-int",
+      agent: "build",
+      tool: "shell",
+      input: { command: "CHAR=JEF1056 timeout 120 .venv/bin/python -u progression.py", background: true },
+      status: "completed",
+      result: { content: [{ type: "text", text: "Command moved to the background (shell ID: sh_live1)." }] },
+    });
+    assert.throws(
+      () => hooks["tool.execute.before"]({
+        sessionID: "p-int",
+        tool: "shell",
+        input: { command: "CHAR=JEF1056 timeout 120 .venv/bin/python -u progression.py", background: true },
+      }),
+      /sh_live1 is still running/,
+    );
+    const editRes = { content: [{ type: "text", text: "edited" }] };
+    const editEv = {
+      sessionID: "p-int",
+      agent: "build",
+      tool: "edit",
+      input: { filePath: "/repo/progression.py" },
+      status: "completed",
+      result: editRes,
+    };
+    hooks["tool.execute.after"](editEv);
+    assert.match(editEv.result.content.map((p) => p.text).join("\n"), /sh_live1 is still running progression\.py/);
+
+    await hooks["session.context"]({
+      sessionID: "p-int",
+      messages: [{ metadata: { source: "shell", shellID: "sh_live1", state: "completed" } }],
+    });
+    assert.doesNotThrow(() => hooks["tool.execute.before"]({
+      sessionID: "p-int",
+      tool: "shell",
+      input: { command: "CHAR=JEF1056 timeout 120 .venv/bin/python -u progression.py", background: true },
+    }));
+
+    // Active general subagent warns on concurrent parent edit and clears on completion
+    hooks["tool.execute.after"]({
+      sessionID: "p-int",
+      agent: "build",
+      tool: "subagent",
+      input: { agent: "general", description: "Edit helper", prompt: "Edit helper.py" },
+      status: "completed",
+      result: { content: [{ type: "text", text: "Started (sessionID: child-gen-1)" }], metadata: { sessionID: "child-gen-1" } },
+    });
+    const genEditEv = {
+      sessionID: "p-int",
+      agent: "build",
+      tool: "edit",
+      input: { filePath: "/repo/other.py" },
+      status: "completed",
+      result: { content: [{ type: "text", text: "edited" }] },
+    };
+    hooks["tool.execute.after"](genEditEv);
+    assert.match(genEditEv.result.content.map((p) => p.text).join("\n"), /`general` subagent \(child-gen-1\) is still running/);
+    await hooks["session.context"]({
+      sessionID: "p-int",
+      messages: [{ metadata: { source: "subagent", childID: "child-gen-1", state: "completed" } }],
+    });
+  } finally {
+    if (typeof teardown === "function") teardown();
+    if (prevTelemetry === undefined) delete process.env.OPENCODE_HELM_TELEMETRY;
+    else process.env.OPENCODE_HELM_TELEMETRY = prevTelemetry;
+  }
+});
+
+test("session audit regressions: cd/git/py_compile non-checks, diff_tip filename false-positive, and bg launch attempts", () => {
+  // 1. Setup/git/py_compile commands are not check runs.
+  for (const cmd of [
+    "cd /repo && .venv/bin/python -m py_compile all_farm.py && echo OK",
+    'cd /repo && git add -A && git commit -m "Archive legacy files; all_farm.py smoke test"',
+    'cd /repo && mkdir archive && for f in a.py test-replay-smoke.js; do git mv "$f" archive/; done && ls . archive',
+  ]) {
+    assert.equal(isNonCheckShell(cmd), true, `expected non-check: ${cmd}`);
+  }
+
+  // 2. git commit mentioning edited file and test must not record check_pass or attempts.
+  const events = [];
+  const tracker = createStuckTracker({
+    directivesPath: null,
+    ledgerPath: null,
+    onEvent: (type, detail) => events.push({ type, ...detail }),
+  });
+  tracker.recordToolAfter({
+    sessionID: "reg-1",
+    tool: "edit",
+    input: { filePath: "/repo/all_farm.py" },
+    status: "completed",
+    text: "ok",
+  });
+  tracker.recordToolAfter({
+    sessionID: "reg-1",
+    tool: "shell",
+    input: { command: 'cd /repo && git add -A && git commit -m "fix all_farm.py smoke test"' },
+    status: "completed",
+    text: "[main abc123] fix all_farm.py smoke test",
+  });
+  let state = tracker.getSessionState("reg-1");
+  assert.equal(state.lastCheck, null);
+  assert.equal(state.totalAttempts, 0);
+  assert.equal(state.evolution.some((e) => e.kind === "check_pass"), false);
+
+  // 3. background: true launch must not increment totalAttempts/attemptsSinceProgress or log attempt.
+  tracker.recordToolAfter({
+    sessionID: "reg-1",
+    tool: "shell",
+    input: {
+      command: "cd /repo && CHAR=JEF1056 .venv/bin/python -u all_farm.py > /tmp/run.log 2>&1",
+      background: true,
+    },
+    status: "completed",
+    text: "Started background shell (shell ID: sh_bg123)",
+  });
+  state = tracker.getSessionState("reg-1");
+  assert.equal(state.totalAttempts, 0);
+  assert.equal(state.attemptsSinceProgress, 0);
+  assert.equal(state.evolution.some((e) => e.kind === "attempt"), false);
+
+  // 4. Real runnable segment after cd && py_compile does record check_pass and lastCheck.
+  tracker.recordToolAfter({
+    sessionID: "reg-1",
+    tool: "shell",
+    input: { command: "cd /repo && .venv/bin/python -m py_compile all_farm.py && MODE=build .venv/bin/python -u all_farm.py" },
+    status: "completed",
+    text: "BUILD OK",
+  });
+  state = tracker.getSessionState("reg-1");
+  assert.equal(state.lastCheck?.passed, true);
+  assert.equal(state.totalAttempts, 1);
+  assert.equal(state.evolution.some((e) => e.kind === "check_pass"), true);
+
+  // 5. Hyphenated filename containing "test" inside git mv loop must not fire diff_tip after 8+ edits.
+  for (let i = 0; i < 9; i += 1) {
+    tracker.recordToolAfter({
+      sessionID: "reg-2",
+      tool: "edit",
+      input: { filePath: "/repo/all_farm.py" },
+      status: "completed",
+      text: "ok",
+    });
+  }
+  const archiveNudge = tracker.recordToolAfter({
+    sessionID: "reg-2",
+    tool: "shell",
+    input: {
+      command: 'cd /repo && mkdir archive && for f in a.py test-replay-smoke.js; do git mv "$f" archive/; done && ls . archive',
+    },
+    status: "completed",
+    text: "archive",
+  });
+  assert.equal(events.some((e) => e.type === "diff_tip" && e.sessionID === "reg-2"), false);
+  assert.equal(archiveNudge, null);
 });
