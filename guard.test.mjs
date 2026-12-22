@@ -3361,3 +3361,60 @@ test("evaluateShellPermission blocks detached background shells while allowing t
     assert.equal(res.deny, false, `expected allow for: ${cmd}, got: ${res.message}`);
   }
 });
+
+test("createShellWatchdog skips persistent shells from recordToolAfter and onIdle payload", () => {
+  const scheduled = [];
+  const checkins = [];
+  const watchdog = createShellWatchdog({
+    checkinMs: 5000,
+    repeatUnwatchedMs: 15000,
+    hasActiveAutomation: () => false,
+    onCheckin: (ev) => checkins.push(ev),
+    setTimer: (fn, ms) => {
+      const handle = { fn, ms, cleared: false };
+      scheduled.push(handle);
+      return handle;
+    },
+    clearTimer: (handle) => {
+      if (handle) handle.cleared = true;
+    },
+  });
+
+  // Case 1: marked persistent via tool input (OpenCode strips `persistent` from experimental.idle background items)
+  watchdog.recordToolAfter({
+    sessionID: "s_persist",
+    tool: "shell",
+    input: { command: "npm run dev", persistent: true },
+    status: "completed",
+    text: "Started background process (shell ID: sh_persist_1)\nOutput is streaming to: /tmp/sh_persist_1.log",
+  });
+  watchdog.onIdle({
+    sessionID: "s_persist",
+    background: [{ kind: "shell", sessionID: "s_persist", shellID: "sh_persist_1", command: "npm run dev" }],
+  });
+  assert.equal(scheduled.length, 0);
+
+  // Active shell tracking should still record it so collision checks work
+  assert.equal(watchdog.getActiveShells("s_persist").some((s) => s.shellID === "sh_persist_1"), true);
+
+  // Case 2: marked persistent directly on the onIdle background item
+  watchdog.onIdle({
+    sessionID: "s_persist_2",
+    background: [
+      { kind: "shell", sessionID: "s_persist_2", shellID: "sh_persist_2", command: "vite", persistent: true },
+    ],
+  });
+  assert.equal(scheduled.length, 0);
+
+  // Case 3: non-persistent shell still schedules a check-in
+  watchdog.onIdle({
+    sessionID: "s_normal",
+    background: [{ kind: "shell", sessionID: "s_normal", shellID: "sh_normal_1", command: "python3 train.py" }],
+  });
+  assert.equal(scheduled.length, 1);
+  scheduled[0].fn();
+  assert.equal(checkins.length, 1);
+  assert.equal(checkins[0].shellID, "sh_normal_1");
+
+  watchdog.dispose();
+});

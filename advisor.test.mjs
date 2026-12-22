@@ -41,22 +41,25 @@ function makeFakeSpawn(behavior) {
   return { spawnImpl, calls };
 }
 
-test("buildAgyArgs constructs read-only headless args without --dangerously-skip-permissions", () => {
+test("buildAgyArgs constructs read-only stream-json args with default medium effort and no timeout", () => {
+  const defaults = buildAgyArgs({ prompt: "Check this" });
+  assert.equal(defaults.includes("--dangerously-skip-permissions"), false);
+  assert.equal(defaults.includes("--disable-slash-commands"), true);
+  assert.equal(defaults[defaults.indexOf("--output-format") + 1], "stream-json");
+  assert.equal(defaults[defaults.indexOf("--agent") + 1], "advisor");
+  assert.equal(defaults[defaults.indexOf("--effort") + 1], "medium");
+  assert.equal(defaults.includes("--print-timeout"), false);
+  assert.equal(defaults[defaults.indexOf("--settings") + 1], ADVISOR_READ_ONLY_SETTINGS);
+
   const args = buildAgyArgs({
     prompt: "Review auth flow",
     conversation: "conv-123",
-    effort: "medium",
+    effort: "high",
     agent: "advisor",
     timeoutMs: 120_000,
   });
-  assert.equal(args.includes("--dangerously-skip-permissions"), false);
-  assert.equal(args.includes("--disable-slash-commands"), true);
-  assert.equal(args.includes("--output-format"), true);
-  assert.equal(args[args.indexOf("--output-format") + 1], "json");
-  assert.equal(args[args.indexOf("--agent") + 1], "advisor");
-  assert.equal(args[args.indexOf("--effort") + 1], "medium");
+  assert.equal(args[args.indexOf("--effort") + 1], "high");
   assert.equal(args[args.indexOf("--print-timeout") + 1], "120s");
-  assert.equal(args[args.indexOf("--settings") + 1], ADVISOR_READ_ONLY_SETTINGS);
   assert.equal(args[args.indexOf("--conversation") + 1], "conv-123");
 });
 
@@ -129,7 +132,8 @@ test("createAntigravityTool single-turn and multi-turn return clean markdown, in
   assert.deepEqual(progressUpdates, [{ title: "Consulting Antigravity advisor" }]);
   assert.equal(calls[0].opts.cwd, "/tmp/custom-advisor-dir");
   assert.notEqual(calls[0].opts.cwd, process.cwd());
-  assert.equal(calls[0].args[calls[0].args.indexOf("--effort") + 1], "high");
+  assert.equal(calls[0].args[calls[0].args.indexOf("--effort") + 1], "medium");
+  assert.equal(calls[0].args.includes("--print-timeout"), false);
   assert.equal(calls[0].args.includes("--conversation"), false);
   assert.equal(consultEvents[0].ok, true);
   assert.equal(consultEvents[0].continued, false);
@@ -262,4 +266,50 @@ test("createStuckTracker resets gates and logs advisor evolution on successful a
   const st = tracker.getSessionState("adv-1");
   assert.deepEqual(st.gatedTargets, []);
   assert.equal(st.evolution.some((e) => e.kind === "advisor"), true);
+});
+
+test("createAntigravityTool streams NDJSON deltas via toolCtx.progress", async () => {
+  const { spawnImpl } = makeFakeSpawn({
+    run: (child) => {
+      const init = JSON.stringify({ event: "init", conversation_id: "conv-stream-1" });
+      const d1 = JSON.stringify({
+        event: "step_update",
+        step_update: { step_type: "agent_response", text_delta: "First " },
+      });
+      const d2 = JSON.stringify({
+        event: "step_update",
+        step_update: { step_type: "agent_response", text_delta: "part." },
+      });
+      const res = JSON.stringify({
+        event: "result",
+        result: {
+          conversation_id: "conv-stream-1",
+          status: "SUCCESS",
+          response: "First part.\n",
+        },
+      });
+      // Split across chunk boundaries to verify line buffering.
+      child.stdout.emit("data", `${init}\n${d1.slice(0, 20)}`);
+      child.stdout.emit("data", `${d1.slice(20)}\n${d2}\n${res}\n`);
+      child.emit("close", 0, null);
+    },
+  });
+
+  const progressUpdates = [];
+  const tool = createAntigravityTool({
+    existsDirFn: () => true,
+    agyBin: "/opt/homebrew/bin/agy",
+    spawnImpl,
+  });
+
+  const out = await tool.execute(
+    { prompt: "Stream check" },
+    { sessionID: "s-stream", progress: async (u) => progressUpdates.push(u) },
+  );
+
+  assert.equal(out.content[0].text, "First part.\n\nconversation: conv-stream-1");
+  assert.equal(out.metadata.effort, "medium");
+  assert.equal(out.metadata.conversation, "conv-stream-1");
+  assert.equal(progressUpdates.some((u) => u.conversation === "conv-stream-1"), true);
+  assert.equal(progressUpdates.some((u) => u.output?.includes("First ")), true);
 });

@@ -5,8 +5,10 @@ import path from "node:path";
 
 export const DEFAULT_ADVISOR_DIR = path.join(os.homedir(), "antigravity-advisor", "cli-project");
 export const DEFAULT_ADVISOR_AGENT = "advisor";
-export const DEFAULT_ADVISOR_TIMEOUT_MS = 120_000;
+export const DEFAULT_ADVISOR_EFFORT = "medium";
+export const DEFAULT_ADVISOR_TIMEOUT_MS = 0;
 export const VALID_EFFORTS = new Set(["low", "medium", "high"]);
+const STREAM_PROGRESS_THROTTLE_MS = 250;
 export const ADVISOR_READ_ONLY_SETTINGS = JSON.stringify({
   permissions: { deny: ["write_file(*)", "command(*)"] },
 });
@@ -62,30 +64,51 @@ export function buildAgyEnv(env = process.env) {
 export function buildAgyArgs({
   prompt,
   conversation,
-  effort = "high",
+  effort = DEFAULT_ADVISOR_EFFORT,
   agent = DEFAULT_ADVISOR_AGENT,
   timeoutMs = DEFAULT_ADVISOR_TIMEOUT_MS,
 }) {
-  const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
   const args = [
     "-p",
     prompt,
     "--output-format",
-    "json",
+    "stream-json",
     "--agent",
     agent,
     "--effort",
     effort,
     "--disable-slash-commands",
-    "--print-timeout",
-    `${timeoutSec}s`,
     "--settings",
     ADVISOR_READ_ONLY_SETTINGS,
   ];
+  if (typeof timeoutMs === "number" && timeoutMs > 0) {
+    const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
+    args.push("--print-timeout", `${timeoutSec}s`);
+  }
   if (typeof conversation === "string" && conversation.trim()) {
     args.push("--conversation", conversation.trim());
   }
   return args;
+}
+
+export function parseAgyStreamLine(line) {
+  if (typeof line !== "string") return null;
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function unwrapAgyEnvelope(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (parsed.event === "result" && parsed.result && typeof parsed.result === "object" && !Array.isArray(parsed.result)) {
+    return parsed.result;
+  }
+  return parsed;
 }
 
 export function parseAgyJsonOutput(stdout) {
@@ -93,21 +116,12 @@ export function parseAgyJsonOutput(stdout) {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   try {
-    const parsed = JSON.parse(trimmed);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    return unwrapAgyEnvelope(JSON.parse(trimmed));
   } catch {
     const lines = trimmed.split(/\r?\n/);
     for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i].trim();
-      if (!line.startsWith("{") || !line.endsWith("}")) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return parsed;
-        }
-      } catch {
-        // Keep scanning upward for a valid JSON envelope.
-      }
+      const parsed = parseAgyStreamLine(lines[i]);
+      if (parsed) return unwrapAgyEnvelope(parsed);
     }
     return null;
   }
@@ -145,7 +159,7 @@ export function createAntigravityTool(options = {}) {
   const timeoutMs =
     typeof options.timeoutMs === "number" && options.timeoutMs > 0
       ? options.timeoutMs
-      : DEFAULT_ADVISOR_TIMEOUT_MS;
+      : 0;
   const agent =
     typeof options.agent === "string" && options.agent.trim()
       ? options.agent.trim()
@@ -171,7 +185,7 @@ export function createAntigravityTool(options = {}) {
         effort: {
           type: "string",
           enum: ["low", "medium", "high"],
-          description: "Reasoning effort level (default: high).",
+          description: "Reasoning effort level (default: medium).",
         },
       },
       required: ["prompt"],
@@ -185,7 +199,7 @@ export function createAntigravityTool(options = {}) {
         return advisorErrorResult("prompt must be a non-empty string");
       }
 
-      const effort = args?.effort === undefined || args?.effort === "" ? "high" : String(args.effort);
+      const effort = args?.effort === undefined || args?.effort === "" ? DEFAULT_ADVISOR_EFFORT : String(args.effort);
       if (!VALID_EFFORTS.has(effort)) {
         return advisorErrorResult(`invalid effort "${effort}" (expected low, medium, or high)`);
       }
@@ -248,6 +262,13 @@ export function createAntigravityTool(options = {}) {
         let aborted = false;
         let stdout = "";
         let stderr = "";
+        let lineBuf = "";
+        let convId = conversation || "";
+        let streamedText = "";
+        let finalResult = null;
+        let liveTitle = "Consulting Antigravity advisor";
+        let lastProgressAt = 0;
+        let progressTimer = null;
         let killTimer = null;
 
         let child;
@@ -280,11 +301,14 @@ export function createAntigravityTool(options = {}) {
           killTimer.unref?.();
         };
 
-        const timer = setTimeout(() => {
-          timedOut = true;
-          terminateChild();
-        }, timeoutMs);
-        timer.unref?.();
+        const timer =
+          timeoutMs > 0
+            ? setTimeout(() => {
+                timedOut = true;
+                terminateChild();
+              }, timeoutMs)
+            : null;
+        timer?.unref?.();
 
         const onAbort = () => {
           aborted = true;
@@ -292,8 +316,77 @@ export function createAntigravityTool(options = {}) {
         };
         toolCtx?.signal?.addEventListener?.("abort", onAbort, { once: true });
 
+        const emitProgress = () => {
+          lastProgressAt = Date.now();
+          if (progressTimer) {
+            clearTimeout(progressTimer);
+            progressTimer = null;
+          }
+          try {
+            const p = toolCtx?.progress?.({
+              title: liveTitle,
+              ...(streamedText ? { output: streamedText } : {}),
+              ...(convId ? { conversation: convId } : {}),
+              effort,
+            });
+            if (p && typeof p.catch === "function") p.catch(() => {});
+          } catch {
+            // Progress updates are best-effort.
+          }
+        };
+
+        const scheduleProgress = () => {
+          if (typeof toolCtx?.progress !== "function") return;
+          const elapsed = Date.now() - lastProgressAt;
+          if (elapsed >= STREAM_PROGRESS_THROTTLE_MS) {
+            emitProgress();
+          } else if (!progressTimer) {
+            progressTimer = setTimeout(emitProgress, STREAM_PROGRESS_THROTTLE_MS - elapsed);
+            progressTimer.unref?.();
+          }
+        };
+
+        const handleStreamLine = (line) => {
+          const msg = parseAgyStreamLine(line);
+          if (!msg) return;
+          if (msg.event === "init") {
+            if (typeof msg.conversation_id === "string" && msg.conversation_id.trim()) {
+              convId = msg.conversation_id.trim();
+            }
+            emitProgress();
+            return;
+          }
+          if (msg.event === "step_update" && msg.step_update && typeof msg.step_update === "object") {
+            const u = msg.step_update;
+            if (!convId && typeof u.conversation_id === "string" && u.conversation_id.trim()) {
+              convId = u.conversation_id.trim();
+            }
+            let changed = false;
+            if (typeof u.text_delta === "string" && u.text_delta) {
+              streamedText += u.text_delta;
+              changed = true;
+            }
+            const nextTitle =
+              u.step_type === "agent_response"
+                ? "Advisor: responding..."
+                : u.step_type && u.step_type !== "user_input"
+                  ? "Advisor: working..."
+                  : liveTitle;
+            if (nextTitle !== liveTitle) {
+              liveTitle = nextTitle;
+              changed = true;
+            }
+            if (changed) scheduleProgress();
+            return;
+          }
+          if (msg.event === "result" && msg.result && typeof msg.result === "object") {
+            finalResult = msg.result;
+          }
+        };
+
         const cleanup = () => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
+          if (progressTimer) clearTimeout(progressTimer);
           if (killTimer) clearTimeout(killTimer);
           toolCtx?.signal?.removeEventListener?.("abort", onAbort);
         };
@@ -310,6 +403,13 @@ export function createAntigravityTool(options = {}) {
         child.stderr?.setEncoding?.("utf8");
         child.stdout?.on?.("data", (chunk) => {
           stdout += chunk;
+          lineBuf += chunk;
+          let idx;
+          while ((idx = lineBuf.indexOf("\n")) !== -1) {
+            const line = lineBuf.slice(0, idx);
+            lineBuf = lineBuf.slice(idx + 1);
+            handleStreamLine(line);
+          }
         });
         child.stderr?.on?.("data", (chunk) => {
           stderr += chunk;
@@ -320,6 +420,11 @@ export function createAntigravityTool(options = {}) {
         });
 
         child.on?.("close", (code, signal) => {
+          if (lineBuf.trim()) {
+            handleStreamLine(lineBuf);
+            lineBuf = "";
+          }
+          if (progressTimer) emitProgress();
           if (aborted) {
             finish(advisorErrorResult("request aborted"), false);
             return;
@@ -329,24 +434,24 @@ export function createAntigravityTool(options = {}) {
             return;
           }
 
-          const envelope = parseAgyJsonOutput(stdout);
+          const envelope = finalResult ?? parseAgyJsonOutput(stdout);
           if (envelope && envelope.status === "SUCCESS" && typeof envelope.response === "string") {
             const answer = envelope.response.trim();
             if (!answer) {
               finish(advisorErrorResult("advisor returned an empty response"), false);
               return;
             }
-            const convId =
+            const resultConvId =
               typeof envelope.conversation_id === "string" && envelope.conversation_id.trim()
                 ? envelope.conversation_id.trim()
-                : "";
-            const text = convId ? `${answer}\n\nconversation: ${convId}` : answer;
+                : convId;
+            const text = resultConvId ? `${answer}\n\nconversation: ${resultConvId}` : answer;
             finish(
               {
                 content: [{ type: "text", text }],
                 metadata: {
                   title: "Consulting Antigravity advisor",
-                  ...(convId ? { conversation: convId } : {}),
+                  ...(resultConvId ? { conversation: resultConvId } : {}),
                   effort,
                 },
               },

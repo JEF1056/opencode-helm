@@ -3428,6 +3428,7 @@ export function createShellWatchdog({
   const pendingBySession = new Map();
   const activeBySession = new Map();
   const checkedShellIDs = new Set();
+  const persistentShellIDs = new Set();
   const shellOutPaths = new Map();
 
   function rememberBounded(collection, key, val) {
@@ -3461,6 +3462,9 @@ export function createShellWatchdog({
     const idMatch = text.match(/\(shell ID:\s*([^)\s]+)\)/);
     if (!idMatch) return;
     const shellID = idMatch[1];
+    if (input?.persistent === true) {
+      rememberBounded(persistentShellIDs, shellID);
+    }
     const outMatch = text.match(/Output is streaming to:\s*(\S+)/);
     const outPath = outMatch ? outMatch[1] : null;
     if (outPath) {
@@ -3481,6 +3485,7 @@ export function createShellWatchdog({
 
   function cancelShell(shellID, sessionID = null) {
     if (!shellID) return;
+    persistentShellIDs.delete(shellID);
     for (const [sid, entry] of pendingBySession.entries()) {
       if (entry.shellID === shellID && (!sessionID || sid === sessionID)) {
         clearTimer(entry.timer);
@@ -3598,7 +3603,10 @@ export function createShellWatchdog({
       cancelSession(sessionID);
       return;
     }
-    const ownedShells = liveOwned.filter(
+    const checkableOwned = liveOwned.filter(
+      (b) => !(b.persistent === true || persistentShellIDs.has(b.shellID)),
+    );
+    const ownedShells = checkableOwned.filter(
       (b) => !(checkedShellIDs.has(b.shellID) || isShellChecked?.(sessionID, b.shellID)),
     );
     const isRepeat = ownedShells.length === 0;
@@ -3606,8 +3614,8 @@ export function createShellWatchdog({
     let delayMs = checkinMs;
     if (!isRepeat) {
       target = ownedShells[0];
-    } else if (watched === false && repeatUnwatchedMs > 0 && liveOwned.length > 0) {
-      target = liveOwned[0];
+    } else if (watched === false && repeatUnwatchedMs > 0 && checkableOwned.length > 0) {
+      target = checkableOwned[0];
       delayMs = repeatUnwatchedMs;
     } else {
       cancelSession(sessionID);
@@ -3649,6 +3657,7 @@ export function createShellWatchdog({
     pendingBySession.clear();
     activeBySession.clear();
     checkedShellIDs.clear();
+    persistentShellIDs.clear();
     shellOutPaths.clear();
   }
 
